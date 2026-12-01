@@ -1,0 +1,123 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">Review Submission #{{ submission.id }}</h1>
+
+  <div class="card">
+    <h3>Submitted Details</h3>
+    <div class="details-grid">
+      <div><strong>Kind</strong><span>{{ submission.kind.value|replace('_', ' ')|title }}</span></div>
+      <div><strong>Title</strong><span>{{ submission.title }}</span></div>
+      <div><strong>Submitted Engine</strong><span>{{ submission.engine or '—' }}</span></div>
+      <div><strong>Version</strong><span>{{ submission.version or '—' }}</span></div>
+      <div><strong>Language</strong><span>{{ submission.language or '—' }}</span></div>
+      <div><strong>Translation</strong><span>{% if submission.kind.value == 'TRANSLATION' %}Yes{% else %}No{% endif %}</span></div>
+      <div><strong>Author</strong><span>{{ submission.author or '—' }}</span></div>
+      <div><strong>Description/Notes</strong><span>{{ submission.description or '—' }}</span></div>
+      <div><strong>Source URL</strong><span>{{ submission.source_url or '—' }}</span></div>
+      <div><strong>External URL</strong><span>{{ submission.external_url or '—' }}</span></div>
+      <div><strong>Contributor Name</strong><span>{{ submission.contributor_name or '—' }}</span></div>
+      <div><strong>Contributor Contact</strong><span>{{ submission.contributor_contact or '—' }}</span></div>
+      <div><strong>Anonymous</strong><span>{% if submission.anonymous %}Yes{% else %}No{% endif %}</span></div>
+      <div><strong>IP / User</strong><span>{{ submission.ip_address or '—' }} / {{ submission.user_id or 'guest' }}</span></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <h3>Moderation</h3>
+    <form method="post" class="form-stacked">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+      <script>
+        document.addEventListener('DOMContentLoaded', function () {
+          const search = document.getElementById('fangame_search');
+          const hidden = document.getElementById('fangame_id');
+          if (!search || !hidden) return;
+          function resolveHiddenId() {
+            hidden.value = '';
+            const val = search.value.trim().toLowerCase();
+            if (!val) return;
+            const options = [...document.querySelectorAll('#games-list option')];
+            const selected = options.find(function (opt) {
+              return (opt.value || '').toLowerCase() === val;
+            });
+            if (selected) {
+              hidden.value = selected.getAttribute('data-id') || '';
+              return;
+            }
+            const matches = options.filter(function (opt) {
+              const title = (opt.getAttribute('data-title') || '').toLowerCase();
+              const alt = (opt.textContent || '').toLowerCase();
+              return title === val || alt.split(',').map(function (s) { return s.trim(); }).includes(val);
+            });
+            if (matches.length === 1) hidden.value = matches[0].getAttribute('data-id') || '';
+          }
+          search.addEventListener('input', resolveHiddenId);
+          search.addEventListener('change', resolveHiddenId);
+          // Pre-fill hidden id if search value matches a game title exactly on load.
+          resolveHiddenId();
+        });
+      </script>
+
+      <label for="action">Decision</label>
+      <select id="action" name="action" required>
+        <option value="APPROVE">Approve & Merge</option>
+        <option value="REJECT">Reject</option>
+      </select>
+
+      <label for="engine">Engine for This Version / Game</label>
+      <input id="engine" name="engine" list="engine-options" maxlength="120" value="{{ submission.engine or '' }}">
+      <datalist id="engine-options">
+        {% for engine_name in engines %}<option value="{{ engine_name }}">{% endfor %}
+      </datalist>
+      <p class="field-hint">A new engine entered during review is saved for this version but not added to the available list.</p>
+
+      <div class="field-wrapper">
+        <label for="fangame_search">
+          Target Game (for New Version / Translation / Metadata, or to merge a New Fangame)
+        </label>
+        <input id="fangame_search" name="fangame_search" type="text" list="games-list"
+               placeholder="Type to filter existing games…"
+               autocomplete="off"
+               value="{% for g in games %}{% if submission and g.id == submission.fangame_id %}{{ g.title }}{% endif %}{% endfor %}">
+        <datalist id="games-list">
+          {% for g in games %}
+            <option value="{{ g.title }} (#{{ g.id }})" data-id="{{ g.id }}" data-title="{{ g.title }}">{{ g.alt_titles or '' }}</option>
+          {% endfor %}
+        </datalist>
+        <input type="hidden" id="fangame_id" name="fangame_id" value="">
+        <p class="field-hint">
+          Select an existing game to merge a New Fangame or add a New Version / Translation. Without a selection, an exact title match is reused; otherwise approval creates a new game. Metadata corrections require an existing target game.
+        </p>
+      </div>
+
+      <p class="field-hint">
+        On approval, any uploaded file will be moved to the canonical archive directory under
+        <code>{{ canonical_path_example.relative_to(settings.archive_root_dir).parent.as_posix() if canonical_path_example and canonical_path_example != settings.archive_root_dir else ('<game>/Original' if submission.kind.value != 'TRANSLATION' else '<game>/Translations/<version>') }}</code>.
+      </p>
+
+      <label for="is_translation">Translation</label>
+      <select id="is_translation" name="is_translation">
+        <option value="false">Original version</option>
+        <option value="true" {% if submission.kind.value == 'TRANSLATION' %}selected{% endif %}>Translation / Fan-made translation</option>
+      </select>
+
+      <label for="version">Final Version String</label>
+      <input id="version" name="version" value="{{ submission.version or '' }}">
+
+      <label for="language">Final Language</label>
+      <input id="language" name="language" value="{{ submission.language or '' }}">
+
+      <label for="release_year">Release Year</label>
+      <input id="release_year" name="release_year" type="number" min="1990" max="2100">
+
+      <label for="admin_notes">Admin Notes</label>
+      <textarea id="admin_notes" name="admin_notes" rows="3"></textarea>
+
+      <div class="actions" style="margin-top:1rem;">
+        <button type="submit" class="button">Confirm</button>
+        <a class="button secondary" href="/admin/submissions">Cancel</a>
+      </div>
+    </form>
+  </div>
+{% endblock %}

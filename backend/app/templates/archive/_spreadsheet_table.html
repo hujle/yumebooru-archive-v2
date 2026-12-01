@@ -1,0 +1,36 @@
+<table class="data-table spreadsheet-table">
+  <thead>
+    <tr>
+      <th class="col-title">Game Title</th>
+      <th class="col-alts">Alternative Titles</th>
+      <th class="col-author">Author</th>
+      <th class="col-engine">Engine</th>
+      <th class="col-version">Version</th>
+      <th class="col-lang">Language</th>
+      <th class="col-trans">Translation</th>
+      <th class="col-year">Release Year</th>
+      <th class="col-size">File Size</th>
+      <th class="col-status">Status</th>
+    </tr>
+  </thead>
+  <tbody>
+    {% for row in rows %}
+      <tr class="{% if row.status == 'MISSING' %}missing{% endif %}">
+        <td class="cell-title col-title"><strong>{{ row.title }}</strong></td>
+        <td class="cell-alts col-alts">{{ row.alt_titles or '—' }}</td>
+        <td class="cell-author col-author">{{ row.author or '—' }}</td>
+        <td class="cell-engine col-engine">{{ row.engine or '—' }}</td>
+        <td class="cell-version col-version">{{ row.version }}</td>
+        <td class="cell-lang col-lang">{{ row.language }}</td>
+        <td class="cell-trans col-trans">{% if row.is_translation %}Yes{% else %}No{% endif %}</td>
+        <td class="cell-year col-year">{{ row.release_year or '—' }}</td>
+        <td class="cell-size col-size">{{ row.file_size_human }}</td>
+        <td class="cell-status col-status"><span class="badge {{ row.status|lower }}">{{ row.status }}</span></td>
+      </tr>
+    {% else %}
+      <tr>
+        <td colspan="10" class="empty-state">No entries found.</td>
+      </tr>
+    {% endfor %}
+  </tbody>
+</table>

@@ -1,0 +1,640 @@
+from __future__ import annotations
+
+import csv
+import io
+import os
+from datetime import datetime, timezone
+from pathlib import Path
+
+import aiofiles
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response, StreamingResponse
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.auth import get_current_user
+from app.dependencies import get_db_session, get_optional_user
+from app.models import (
+    ChangelogEntry,
+    Fangame,
+    FangameStatus,
+    FangameVersion,
+    GameEngine,
+    Submission,
+    SubmissionStatus,
+    User,
+    VersionStatus,
+    now_utc,
+)
+from app.schemas import SubmissionCreate
+from app.services.changelog import build_summary, log_change
+from app.services.email import send_email
+from app.services.filesystem import (
+    _safe_realpath,
+    compute_checksums,
+    get_archive_file,
+    list_archive_directory,
+    sanitize_archive_path,
+)
+from app.services.metrics import refresh_archive_metrics
+from app.services.torrent import get_master_torrent_info, master_torrent_path, regenerate_master_torrent
+
+router = APIRouter(tags=["public"])
+
+
+def _format_bytes(n: int | None) -> str:
+    if n is None:
+        return "—"
+    for unit in ["B", "KiB", "MiB", "GiB", "TiB"]:
+        if abs(n) < 1024:
+            return f"{n:.1f} {unit}"
+        n /= 1024
+    return f"{n:.1f} PiB"
+
+
+def _row_for_version(game: Fangame, version: FangameVersion) -> dict:
+    download_link = None
+    if version.file_path:
+        download_link = f"/download/{version.file_path}"
+    elif version.download_url:
+        download_link = version.download_url
+    return {
+        "game_id": game.id,
+        "version_id": version.id,
+        "title": game.title,
+        "alt_titles": game.alt_titles,
+        "author": game.author,
+        "engine": version.engine or game.engine,
+        "version": version.version,
+        "language": version.language,
+        "is_translation": version.is_translation,
+        "release_year": version.release_year or game.release_year,
+        "file_size": version.file_size,
+        "file_size_human": _format_bytes(version.file_size),
+        "status": version.status.value,
+        "download_link": download_link,
+    }
+
+
+def _spreadsheet_rows(games: list[Fangame]) -> list[dict]:
+    rows: list[dict] = []
+    for game in games:
+        for v in game.versions:
+            rows.append(_row_for_version(game, v))
+        if not game.versions:
+            rows.append(
+                {
+                    "game_id": game.id,
+                    "version_id": None,
+                    "title": game.title,
+                    "alt_titles": game.alt_titles,
+                    "author": game.author,
+                    "engine": game.engine,
+                    "version": "—",
+                    "language": "—",
+                    "is_translation": False,
+                    "release_year": game.release_year,
+                    "file_size": None,
+                    "file_size_human": "—",
+                    "status": game.status.value,
+                    "download_link": None,
+                }
+            )
+    return rows
+
+
+@router.get("/", response_class=HTMLResponse)
+def index(request: Request, db: Session = Depends(get_db_session)):
+    from app.main import templates
+
+    metrics = get_archive_metrics(db)
+    info = get_master_torrent_info()
+    recent = (
+        db.execute(select(ChangelogEntry).order_by(ChangelogEntry.created_at.desc()).limit(10))
+        .unique()
+        .scalars()
+        .all()
+    )
+    return templates.TemplateResponse(
+        "index.html",
+        {
+            "request": request,
+            "title": settings.app_name,
+            "metrics": metrics,
+            "torrent": info,
+            "recent_changes": recent,
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.get("/about", response_class=HTMLResponse)
+def about_page(request: Request):
+    from app.main import templates
+
+    return templates.TemplateResponse(
+        "archive/about.html",
+        {
+            "request": request,
+            "title": "About",
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.get("/spreadsheet", response_class=HTMLResponse)
+def spreadsheet_page(
+    request: Request,
+    db: Session = Depends(get_db_session),
+    missing_only: bool = False,
+    q: str = "",
+):
+    from app.main import templates
+
+    games = db.execute(select(Fangame).order_by(Fangame.title)).unique().scalars().all()
+    rows = _spreadsheet_rows(games)
+    if q:
+        q_lower = q.lower()
+        rows = [
+            r
+            for r in rows
+            if q_lower in (r["title"] or "").lower()
+            or q_lower in (r["alt_titles"] or "").lower()
+            or q_lower in (r["author"] or "").lower()
+            or q_lower in (r["engine"] or "").lower()
+            or q_lower in (r["version"] or "").lower()
+            or q_lower in (r["language"] or "").lower()
+        ]
+    if missing_only:
+        rows = [r for r in rows if r["status"] == "MISSING"]
+    # When requested via HTMX, return only the partial table fragment so it can be
+    # swapped into #spreadsheet-table without duplicating the whole page.
+    if request.headers.get("HX-Request") == "true":
+        return templates.TemplateResponse(
+            "archive/_spreadsheet_table.html",
+            {
+                "request": request,
+                "rows": rows,
+                "missing_only": missing_only,
+                "q": q,
+            },
+        )
+    return templates.TemplateResponse(
+        "archive/spreadsheet.html",
+        {
+            "request": request,
+            "title": "Archive Spreadsheet",
+            "rows": rows,
+            "missing_only": missing_only,
+            "q": q,
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.get("/spreadsheet.csv")
+def spreadsheet_csv(
+    db: Session = Depends(get_db_session),
+    missing_only: bool = False,
+    q: str = "",
+):
+    games = db.execute(select(Fangame).order_by(Fangame.title)).unique().scalars().all()
+    rows = _spreadsheet_rows(games)
+    if q:
+        q_lower = q.lower()
+        rows = [
+            r
+            for r in rows
+            if q_lower in (r["title"] or "").lower()
+            or q_lower in (r["alt_titles"] or "").lower()
+            or q_lower in (r["author"] or "").lower()
+            or q_lower in (r["engine"] or "").lower()
+            or q_lower in (r["version"] or "").lower()
+            or q_lower in (r["language"] or "").lower()
+        ]
+    if missing_only:
+        rows = [r for r in rows if r["status"] == "MISSING"]
+    output = io.StringIO()
+    writer = csv.writer(output)
+    writer.writerow(
+        [
+            "Title",
+            "Alternative Titles",
+            "Author",
+            "Engine",
+            "Version",
+            "Language",
+            "Translation",
+            "Release Year",
+            "File Size (bytes)",
+            "File Size",
+            "Status",
+            "Download Link",
+        ]
+    )
+    for r in rows:
+        writer.writerow(
+            [
+                r["title"],
+                r["alt_titles"],
+                r["author"],
+                r["engine"],
+                r["version"],
+                r["language"],
+                "Yes" if r["is_translation"] else "No",
+                r["release_year"],
+                r["file_size"],
+                r["file_size_human"],
+                r["status"],
+                r["download_link"],
+            ]
+        )
+    return Response(
+        content=output.getvalue(),
+        media_type="text/csv",
+        headers={"Content-Disposition": "attachment; filename=yume_archive_spreadsheet.csv"},
+    )
+
+
+@router.get("/changelog", response_class=HTMLResponse)
+def changelog_page(
+    request: Request,
+    db: Session = Depends(get_db_session),
+):
+    from app.main import templates
+
+    entries = (
+        db.execute(select(ChangelogEntry).order_by(ChangelogEntry.created_at.desc()))
+        .unique()
+        .scalars()
+        .all()
+    )
+    return templates.TemplateResponse(
+        "archive/changelog.html",
+        {
+            "request": request,
+            "title": "Changelog",
+            "entries": entries,
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.get("/changelog.rss")
+def changelog_rss(db: Session = Depends(get_db_session)):
+    entries = (
+        db.execute(select(ChangelogEntry).order_by(ChangelogEntry.created_at.desc()).limit(100))
+        .unique()
+        .scalars()
+        .all()
+    )
+    base = settings.public_base_url.rstrip("/")
+    items = ""
+    for e in entries:
+        title = f"{e.action.value}: {e.title}" + (f" v{e.version_str}" if e.version_str else "")
+        link = f"{base}/games/{e.fangame_id}" if e.fangame_id else base
+        pub = e.created_at.strftime("%a, %d %b %Y %H:%M:%S GMT") if e.created_at else ""
+        items += f"""
+        <item>
+            <title>{title}</title>
+            <link>{link}</link>
+            <description>{e.summary}</description>
+            <pubDate>{pub}</pubDate>
+            <guid>{base}/changelog/{e.id}</guid>
+        </item>
+        """
+    rss = f"""<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+<channel>
+    <title>{settings.app_name} Changelog</title>
+    <link>{base}/changelog</link>
+    <description>Latest changes in the archive</description>
+    {items}
+</channel>
+</rss>"""
+    return Response(content=rss, media_type="application/rss+xml")
+
+
+@router.get("/contributors", response_class=HTMLResponse)
+def contributors_page(request: Request, db: Session = Depends(get_db_session)):
+    from app.main import templates
+
+    approved = (
+        db.execute(
+            select(Submission).where(Submission.status == SubmissionStatus.APPROVED).order_by(Submission.created_at.desc())
+        )
+        .unique()
+        .scalars()
+        .all()
+    )
+    def _humanize_kind(kind: str) -> str:
+        return kind.replace("_", " ").title()
+
+    contributor_rows = []
+    for sub in approved:
+        name = "Anonymous" if sub.anonymous else (sub.contributor_name or "Anonymous")
+        contributor_rows.append(
+            {
+                "name": name,
+                "kind": sub.kind.value,
+                "kind_label": _humanize_kind(sub.kind.value),
+                "title": sub.title,
+                "date": sub.created_at,
+            }
+        )
+    return templates.TemplateResponse(
+        "archive/contributors.html",
+        {
+            "request": request,
+            "title": "Contributors",
+            "contributors": contributor_rows,
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.get("/browse", response_class=HTMLResponse)
+def browse(
+    request: Request,
+    path: str = "",
+    db: Session = Depends(get_db_session),
+):
+    from app.main import templates
+
+    if not settings.enable_directory_browser:
+        raise HTTPException(status_code=404, detail="Directory browser disabled")
+    try:
+        dirs, files, current = list_archive_directory(path or None)
+    except (ValueError, FileNotFoundError, NotADirectoryError):
+        raise HTTPException(status_code=404, detail="Directory not found")
+    parent = None
+    root = _safe_realpath(settings.archive_root_dir)
+    current_resolved = _safe_realpath(current)
+    if current_resolved != root:
+        parent_resolved = current_resolved.parent
+        try:
+            parent_rel = parent_resolved.relative_to(root).as_posix()
+        except ValueError:
+            parent_rel = ""
+        parent = parent_rel
+    return templates.TemplateResponse(
+        "archive/directory_browser.html",
+        {
+            "request": request,
+            "title": "Browse Archive" + (f" / {path}" if path else ""),
+            "path": path,
+            "parent": parent,
+            "dirs": dirs,
+            "files": files,
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.get("/download/{filepath:path}")
+def download_file(request: Request, filepath: str):
+    if not settings.enable_directory_browser:
+        raise HTTPException(status_code=404, detail="Downloads disabled")
+    try:
+        target = get_archive_file(filepath)
+    except FileNotFoundError:
+        raise HTTPException(status_code=404, detail="File not found")
+
+    range_header = request.headers.get("range")
+    file_size = target.stat().st_size
+    media_type = "application/octet-stream"
+
+    if range_header:
+        try:
+            unit, ranges = range_header.strip().split("=")
+            start_str, end_str = ranges.split("-")
+            start = int(start_str) if start_str else 0
+            end = int(end_str) if end_str else file_size - 1
+            if start >= file_size or end >= file_size or start > end:
+                raise ValueError
+            length = end - start + 1
+
+            def _range_iter():
+                with open(target, "rb") as f:
+                    f.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk_size = min(1024 * 1024, remaining)
+                        data = f.read(chunk_size)
+                        if not data:
+                            break
+                        yield data
+                        remaining -= len(data)
+
+            return StreamingResponse(
+                _range_iter(),
+                status_code=206,
+                media_type=media_type,
+                headers={
+                    "Content-Range": f"bytes {start}-{end}/{file_size}",
+                    "Content-Length": str(length),
+                    "Accept-Ranges": "bytes",
+                    "Content-Disposition": f'attachment; filename="{target.name}"',
+                },
+            )
+        except Exception:
+            pass
+
+    return FileResponse(
+        target,
+        media_type=media_type,
+        filename=target.name,
+        headers={"Accept-Ranges": "bytes"},
+    )
+
+
+@router.get("/file-info")
+def file_info(request: Request, path: str):
+    from fastapi.responses import HTMLResponse
+
+    target = sanitize_archive_path(path)
+    if not target or not target.exists() or not target.is_file():
+        raise HTTPException(status_code=404, detail="File not found")
+    md5, sha256 = compute_checksums(target)
+    size = _format_bytes(target.stat().st_size)
+    html = f"""
+    <div class="file-info-body">
+      <p><strong>Path:</strong> {path}</p>
+      <p><strong>Size:</strong> {size}</p>
+      <p><strong>MD5:</strong> {md5 or '—'}</p>
+      <p><strong>SHA256:</strong> {sha256 or '—'}</p>
+    </div>
+    """
+    return HTMLResponse(content=html)
+
+
+@router.get("/torrents/yume_nikki_fangames_archive.torrent")
+def master_torrent_download():
+    path = master_torrent_path()
+    if not path.exists():
+        regenerate_master_torrent()
+    return FileResponse(path, media_type="application/x-bittorrent", filename=path.name)
+
+
+@router.get("/submit", response_class=HTMLResponse)
+def submit_page(
+    request: Request,
+    db: Session = Depends(get_db_session),
+):
+    from app.main import templates
+
+    return templates.TemplateResponse(
+        "archive/submit.html",
+        {
+            "request": request,
+            "title": "Submit a Fangame",
+            "error": None,
+            "success": None,
+            "engines": db.execute(
+                select(GameEngine.name).order_by(GameEngine.name)
+            ).scalars().all(),
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.post("/submit")
+async def submit(
+    request: Request,
+    db: Session = Depends(get_db_session),
+    kind: str = Form(...),
+    title: str = Form(...),
+    engine: str | None = Form(None, max_length=120),
+    version: str | None = Form(None),
+    language: str | None = Form(None),
+    is_translation: bool = Form(False),
+    author: str | None = Form(None),
+    description: str | None = Form(None),
+    source_url: str | None = Form(None),
+    external_url: str | None = Form(None),
+    contributor_name: str | None = Form(None),
+    contributor_contact: str | None = Form(None),
+    anonymous: bool = Form(False),
+    file: UploadFile | None = File(None),
+):
+    from app.main import templates
+
+    from app.services.storage import sanitize_name
+
+    settings.uploads_tmp_dir.mkdir(parents=True, exist_ok=True)
+    saved_path: str | None = None
+    if file and file.filename:
+        size = 0
+        safe_name = sanitize_name(file.filename)
+        dest = settings.uploads_tmp_dir / f"{now_utc().timestamp()}_{safe_name}"
+        async with aiofiles.open(dest, "wb") as out:
+            while True:
+                chunk = await file.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > settings.max_upload_size_bytes:
+                    dest.unlink(missing_ok=True)
+                    raise HTTPException(status_code=413, detail="Upload too large")
+                await out.write(chunk)
+        saved_path = str(dest)
+
+    ip = request.client.host if request.client else None
+    current_user = get_current_user(request, db)
+    sub = Submission(
+        kind=kind,
+        title=title,
+        engine=(engine or "").strip() or None,
+        version=version,
+        language=language,
+        author=author,
+        description=description,
+        source_url=source_url,
+        file_path=saved_path,
+        external_url=external_url,
+        contributor_name=contributor_name,
+        contributor_contact=contributor_contact,
+        anonymous=anonymous,
+        ip_address=ip,
+        user_id=current_user.id if current_user else None,
+        status=SubmissionStatus.PENDING,
+    )
+    db.add(sub)
+    db.commit()
+
+    # Notify admin(s) if SMTP configured
+    admin_emails = [u.email for u in db.execute(select(User)).unique().scalars().all() if u.is_superadmin]
+    if admin_emails and settings.smtp_host:
+        subject = "New Yume Archive submission awaiting review"
+        body = (
+            f"A new submission has been received:\n\n"
+            f"Title: {title}\nKind: {kind}\n"
+            f"Review at: {settings.public_base_url.rstrip('/')}/admin/submissions/{sub.id}/review"
+        )
+        for addr in admin_emails:
+            send_email(addr, subject, body)
+
+    return templates.TemplateResponse(
+        "archive/submit.html",
+        {
+            "request": request,
+            "title": "Submit a Fangame",
+            "error": None,
+            "success": "Thank you! Your submission has been received and is awaiting review.",
+            "engines": db.execute(
+                select(GameEngine.name).order_by(GameEngine.name)
+            ).scalars().all(),
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.get("/games/{game_id}", response_class=HTMLResponse)
+def game_detail(
+    request: Request,
+    game_id: int,
+    db: Session = Depends(get_db_session),
+):
+    from app.main import templates
+
+    game = db.get(Fangame, game_id)
+    if not game:
+        raise HTTPException(status_code=404, detail="Game not found")
+    return templates.TemplateResponse(
+        "archive/game_detail.html",
+        {
+            "request": request,
+            "title": game.title,
+            "game": game,
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+# metrics helpers
+from app.models import ArchiveMetric
+
+
+def get_archive_metrics(db: Session) -> dict:
+    metric = db.get(ArchiveMetric, 1)
+    games = db.execute(select(Fangame)).unique().scalars().all()
+    total_versions = sum(len(g.versions) for g in games)
+    info = get_master_torrent_info()
+    if not metric:
+        metric = ArchiveMetric(id=1)
+        db.add(metric)
+    metric.total_size_bytes = info["total_size_bytes"]
+    metric.total_games = len(games)
+    metric.total_versions = total_versions
+    metric.last_updated_at = now_utc()
+    db.commit()
+    return {
+        "total_size_bytes": metric.total_size_bytes,
+        "total_size_gb": round(metric.total_size_bytes / (1024 ** 3), 3),
+        "total_games": metric.total_games,
+        "total_versions": metric.total_versions,
+        "last_updated_at": metric.last_updated_at,
+        "master_torrent_url": info["download_url"],
+        "master_magnet_uri": info["magnet_uri"],
+    }

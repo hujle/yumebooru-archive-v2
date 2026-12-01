@@ -1,0 +1,235 @@
+from __future__ import annotations
+
+import re
+import shutil
+from pathlib import Path
+
+from fastapi import UploadFile
+
+from app.config import settings
+from app.services.filesystem import _safe_realpath, compute_checksums, is_path_within_archive
+
+
+# Characters that are unsafe or annoying in filenames across OSes.
+_ILLEGAL_CHARS = re.compile(r'[\\/:*?"<>|]')
+
+
+def sanitize_name(name: str | None) -> str:
+    """Convert an arbitrary string into a safe filesystem directory/file name."""
+    if not name:
+        return "_"
+    name = str(name).strip()
+    # Normalize path traversal sequences and separators.
+    name = name.replace("..", "_")
+    name = name.replace("/", "_").replace("\\", "_")
+    # Remove illegal characters.
+    name = _ILLEGAL_CHARS.sub("", name)
+    # Collapse whitespace runs to a single underscore for readability.
+    name = re.sub(r"\s+", "_", name)
+    # Trim trailing dots/spaces (problematic on Windows) and underscores.
+    name = name.rstrip(". _")
+    if not name:
+        return "_"
+    return name
+
+
+def build_canonical_directory(game_name: str, version: str, language: str | None, is_translation: bool = False) -> Path:
+    """
+    Return the canonical archive directory for a game version.
+
+    Original:   <archive_root>/<game>/Original/<version>/
+    Translation: <archive_root>/<game>/Translations/<version>/<language>/
+    """
+    safe_game = sanitize_name(game_name)
+    safe_version = sanitize_name(version)
+    if is_translation:
+        safe_language = sanitize_name(language)
+        return settings.archive_root_dir / safe_game / "Translations" / safe_version / safe_language
+    return settings.archive_root_dir / safe_game / "Original" / safe_version
+
+
+def _version_directory(version: "FangameVersion") -> Path | None:
+    """Return the resolved canonical directory for an existing version row, if known."""
+    if not version.file_path:
+        return None
+    # file_path may be a relative file path; derive its directory.
+    rel_dir = Path(version.file_path).parent
+    target = _safe_realpath(settings.archive_root_dir / rel_dir)
+    if not is_path_within_archive(target):
+        return None
+    return target
+
+
+def _pick_filename(upload: UploadFile, version: "FangameVersion") -> str:
+    """Choose a stable filename for an uploaded file inside a canonical version dir."""
+    original = (upload.filename or "upload.bin").strip()
+    # Sanitize but keep the extension if present.
+    safe = sanitize_name(Path(original).stem)
+    suffix = Path(original).suffix.lower() or ".bin"
+    return f"{safe}{suffix}"
+
+
+def _ensure_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+
+
+def _clear_directory_contents(directory: Path) -> None:
+    """Remove all files inside a directory, leaving the directory itself."""
+    for item in directory.iterdir():
+        if item.is_file():
+            item.unlink()
+        elif item.is_dir():
+            shutil.rmtree(item)
+
+
+def save_upload(
+    upload: UploadFile,
+    game: "Fangame",
+    version: "FangameVersion",
+    replace_existing: bool = True,
+) -> Path:
+    """
+    Stream an UploadFile into the canonical archive directory for the version.
+    Computes and sets file_size, md5, sha256 on the version row.
+    """
+    import hashlib
+
+    directory = build_canonical_directory(game.title, version.version, version.language, version.is_translation)
+    _ensure_dir(directory)
+    if replace_existing:
+        _clear_directory_contents(directory)
+
+    filename = _pick_filename(upload, version)
+    dest = directory / filename
+
+    size = 0
+    md5 = hashlib.md5()
+    sha256 = hashlib.sha256()
+
+    with dest.open("wb") as out:
+        while True:
+            chunk = upload.file.read(1024 * 1024)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > settings.max_upload_size_bytes:
+                dest.unlink(missing_ok=True)
+                raise ValueError(f"Upload exceeds max size of {settings.max_upload_size_bytes} bytes")
+            md5.update(chunk)
+            sha256.update(chunk)
+            out.write(chunk)
+
+    version.file_size = size
+    version.md5 = md5.hexdigest()
+    version.sha256 = sha256.hexdigest()
+    version.file_path = dest.relative_to(settings.archive_root_dir).as_posix()
+    version.status = __import__("app.models", fromlist=["VersionStatus"]).VersionStatus.ARCHIVED
+    return dest
+
+
+def move_to_canonical(
+    version: "FangameVersion",
+    old_game_name: str,
+    old_version: str,
+    old_language: str | None,
+    old_is_translation: bool = False,
+    new_game_name: str | None = None,
+) -> Path | None:
+    """
+    Migrate an existing version's archive directory when game/version/language changed.
+    Returns the new file Path, or None if there was nothing to move.
+    """
+    old_dir = _version_directory(version) or build_canonical_directory(
+        old_game_name, old_version, old_language, old_is_translation
+    )
+    new_dir = build_canonical_directory(
+        new_game_name if new_game_name is not None else version.fangame.title,
+        version.version,
+        version.language,
+        version.is_translation,
+    )
+    if old_dir == new_dir:
+        return None
+    if not old_dir.exists():
+        return None
+
+    _ensure_dir(new_dir)
+    # If new_dir already exists and is non-empty, we have a naming collision.
+    if new_dir.exists() and any(new_dir.iterdir()):
+        raise FileExistsError(f"Cannot migrate: destination directory already exists: {new_dir}")
+
+    # Move contents (files) from old to new directory.
+    for item in old_dir.iterdir():
+        target = new_dir / item.name
+        if target.exists():
+            raise FileExistsError(f"Cannot migrate: target file already exists: {target}")
+        shutil.move(str(item), str(target))
+
+    # Clean up now-empty old directory tree up to the game root.
+    _prune_empty_parents(old_dir)
+
+    # Update the stored relative path from the first remaining file.
+    files = [f for f in new_dir.iterdir() if f.is_file()]
+    if files:
+        version.file_path = files[0].relative_to(settings.archive_root_dir).as_posix()
+        version.file_size = files[0].stat().st_size
+        version.md5, version.sha256 = compute_checksums(files[0])
+        return files[0]
+    return None
+
+
+def _prune_empty_parents(directory: Path) -> None:
+    """Remove empty parent directories after a migration, stopping at archive root."""
+    root = _safe_realpath(settings.archive_root_dir)
+    current = directory
+    while current != root:
+        try:
+            if current.exists() and not any(current.iterdir()):
+                current.rmdir()
+        except OSError:
+            break
+        parent = current.parent
+        try:
+            if not parent.is_relative_to(root):
+                break
+        except AttributeError:
+            # Python <3.9 fallback
+            try:
+                parent.relative_to(root)
+            except ValueError:
+                break
+        current = parent
+
+
+def refresh_file_metadata(version: "FangameVersion") -> None:
+    """Recalculate size/checksums for a version's stored file, if present."""
+    if not version.file_path:
+        return
+    path = _safe_realpath(settings.archive_root_dir / version.file_path)
+    if not is_path_within_archive(path) or not path.is_file():
+        version.file_size = None
+        version.md5 = None
+        version.sha256 = None
+        return
+    version.file_size = path.stat().st_size
+    version.md5, version.sha256 = compute_checksums(path)
+
+
+def remove_version_files(version: "FangameVersion") -> None:
+    """Delete a version's canonical directory and prune empty parents."""
+    directory = _version_directory(version)
+    if directory and directory.exists():
+        shutil.rmtree(directory)
+        _prune_empty_parents(directory)
+    version.file_path = None
+    version.file_size = None
+    version.md5 = None
+    version.sha256 = None
+    version.status = __import__("app.models", fromlist=["VersionStatus"]).VersionStatus.MISSING
+
+
+def archive_file_url(version: "FangameVersion") -> str | None:
+    """Return a download URL for a version's archived file, if any."""
+    if version.file_path:
+        return f"/download/{version.file_path}"
+    return None

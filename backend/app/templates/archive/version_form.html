@@ -1,0 +1,70 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">{{ title }}</h1>
+
+  <div class="card" style="max-width:620px;">
+    <form method="post" action="{% if version %}/admin/games/{{ game.id }}/versions/{{ version.id }}{% else %}/admin/games/{{ game.id }}/versions{% endif %}" enctype="multipart/form-data" class="form-stacked">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+      <label for="version">Version</label>
+      <input id="version" name="version" value="{{ version.version if version else '' }}">
+
+      <label for="engine">Game Engine</label>
+      <input id="engine" name="engine" list="engine-options" maxlength="120" value="{{ version.engine if version else (game.engine or '') }}">
+      <datalist id="engine-options">
+        {% for engine_name in engines %}<option value="{{ engine_name }}">{% endfor %}
+      </datalist>
+      <p class="field-hint">Engine is recorded per version. Choose a listed engine or enter a new name to add it to the available list.</p>
+
+      <label for="language">Language / Translation</label>
+      <input id="language" name="language" value="{{ version.language if version else '' }}">
+      <p class="field-hint">Examples: "English", "Japanese", "Russian". Select "Translation" below if this is a fan translation.</p>
+
+      <fieldset>
+        <legend>Type</legend>
+        <label class="radio" style="display:inline-flex;align-items:center;gap:0.5rem;margin-right:1rem;">
+          <input type="radio" name="is_translation" value="false" {% if not version or not version.is_translation %}checked{% endif %}>
+          Original version
+        </label>
+        <label class="radio" style="display:inline-flex;align-items:center;gap:0.5rem;">
+          <input type="radio" name="is_translation" value="true" {% if version and version.is_translation %}checked{% endif %}>
+          Translation / Fan-made translation
+        </label>
+      </fieldset>
+
+      {% if version and version.file_path %}
+        <div class="field-hint">
+          <strong>Current file:</strong> {{ version.file_path }}
+          {% if version.file_size %}({{ version.file_size | format_bytes }}){% endif %}
+          {% if version.md5 %}<br>MD5: {{ version.md5 }}{% endif %}
+        </div>
+      {% endif %}
+
+      <label for="file">Archive File Upload</label>
+      <input id="file" name="file" type="file">
+      <p class="field-hint">Uploading a file will save it to the canonical archive path and compute size/checksums automatically. Leave blank to keep the existing file.</p>
+      <div class="upload-progress" hidden>
+        <progress class="upload-progress-bar" max="100" value="0" aria-label="File upload progress"></progress>
+        <span class="upload-progress-status" role="status" aria-live="polite"></span>
+      </div>
+
+      <label for="download_url">External Download URL (if no file upload)</label>
+      <input id="download_url" name="download_url" value="{{ version.download_url if version else '' }}">
+
+      <label for="release_year">Release Year</label>
+      <input id="release_year" name="release_year" type="number" min="1990" max="2100" value="{{ version.release_year if version else '' }}">
+
+      <label for="status">Status</label>
+      <select id="status" name="status_value">
+        <option value="ARCHIVED" {% if version and version.status.value == 'ARCHIVED' %}selected{% endif %}>Archived</option>
+        <option value="MISSING" {% if version and version.status.value == 'MISSING' %}selected{% endif %}>Missing</option>
+      </select>
+
+      <div class="actions" style="margin-top:1.25rem;">
+        <button type="submit" class="button">Save</button>
+        <a class="button secondary" href="/admin/games/{{ game.id }}/versions">Cancel</a>
+      </div>
+    </form>
+  </div>
+{% endblock %}

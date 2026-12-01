@@ -1,0 +1,57 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">{{ title }}</h1>
+
+  <div class="actions">
+    <a class="button" href="/admin/games/{{ game.id }}/versions/new">New Version</a>
+    <a class="button secondary" href="/admin/games">Back to Games</a>
+  </div>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th class="col-version">Version</th>
+          <th class="col-engine">Engine</th>
+          <th class="col-lang">Language</th>
+          <th class="col-path">File Path</th>
+          <th class="col-size">Size</th>
+          <th class="col-year">Release Year</th>
+          <th class="col-status">Status</th>
+          <th class="col-actions">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for v in versions %}
+          <tr>
+            <td class="cell-version col-version">{{ v.version or '—' }}</td>
+            <td class="col-engine">{{ v.engine or game.engine or '—' }}</td>
+            <td class="col-lang">{{ v.language or '—' }}</td>
+            <td class="cell-path col-path" title="{{ v.file_path or v.download_url or '' }}">
+              {% if v.file_path %}
+                <code class="path-text">{{ v.file_path }}</code>
+              {% elif v.download_url %}
+                <a href="{{ v.download_url }}" class="path-text" target="_blank" rel="noopener">{{ v.download_url }}</a>
+              {% else %}
+                —
+              {% endif %}
+            </td>
+            <td class="col-size">{{ v.file_size|format_bytes if v.file_size else '—' }}</td>
+            <td class="col-year">{{ v.release_year or '—' }}</td>
+            <td class="col-status"><span class="badge {{ v.status.value|lower }}">{{ v.status.value }}</span></td>
+            <td class="col-actions">
+              <div class="row-actions">
+                <a class="button small secondary" href="/admin/games/{{ game.id }}/versions/{{ v.id }}/edit">Edit</a>
+                <form method="post" action="/admin/games/{{ game.id }}/versions/{{ v.id }}/delete" data-confirm="Delete this version?" style="display:inline;">
+                  <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                  <button type="submit" class="button small danger">Delete</button>
+                </form>
+              </div>
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+{% endblock %}

@@ -1,0 +1,41 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">About the Archive</h1>
+
+  <section class="card">
+    <p>
+      The Yume Nikki Fangames Archive is a living, community-maintained preservation project for
+      Yume Nikki fangames and translations. It exists to prevent games, historical builds, and
+      fan-made translations from disappearing.
+    </p>
+    <p>
+      Every entry is catalogued with checksums and a master torrent is kept current so the collection
+      can be mirrored and rebuilt by the community. Missing entries are marked explicitly so visitors
+      know what still needs to be found.
+    </p>
+    <p>
+      You can contribute by using the <a href="/submit">submission form</a>. Anonymous contributions
+      are respected on the public credits page.
+    </p>
+  </section>
+
+  <section class="card">
+    <h2>How to Use</h2>
+    <ul>
+      <li><strong>Browse</strong> the archive directory and download individual files.</li>
+      <li><strong>View the spreadsheet</strong> for a complete catalog with statuses and download links.</li>
+      <li><strong>Download the master torrent</strong> or copy the magnet link to mirror the whole archive.</li>
+      <li><strong>Submit</strong> missing versions, translations, or metadata corrections for review.</li>
+    </ul>
+  </section>
+
+  <section class="card">
+    <h2>Contact</h2>
+    <p>
+      Questions or problems? Reach out through the
+      <a href="https://yumeboo.ru" target="_blank" rel="noopener">Yumebooru</a> site or the linked
+      Discord / Twitter.
+    </p>
+  </section>
+{% endblock %}

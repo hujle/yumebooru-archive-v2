@@ -1,0 +1,95 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">Submit a Fangame</h1>
+  <p class="page-subtitle">
+    Found a missing version, translation, or metadata correction? Submit it here. Admins review every contribution.
+  </p>
+
+  {% if error %}
+    <div class="alert error">{{ error }}</div>
+  {% endif %}
+  {% if success %}
+    <div class="alert success">{{ success }}</div>
+  {% endif %}
+
+  <div class="card" style="max-width:620px;">
+    <form method="post" enctype="multipart/form-data" class="form-stacked">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+      <label for="kind">Submission Type</label>
+      <select id="kind" name="kind" required>
+        <option value="NEW_GAME">New Fangame</option>
+        <option value="NEW_VERSION">New Version</option>
+        <option value="TRANSLATION">Translation Patch</option>
+        <option value="METADATA">Metadata Correction</option>
+      </select>
+
+      <label for="title">Game Title</label>
+      <input id="title" name="title" required>
+
+      <label for="engine">Engine for This Version</label>
+      <input id="engine" name="engine" list="engine-options" maxlength="120">
+      <datalist id="engine-options">
+        {% for engine_name in engines %}<option value="{{ engine_name }}">{% endfor %}
+      </datalist>
+      <p class="field-hint">Choose a listed engine or enter another name for this version. New names submitted here are not added to the available list.</p>
+
+      <label for="version">Version</label>
+      <input id="version" name="version">
+
+      <label for="language">Language / Translation</label>
+      <input id="language" name="language">
+
+      <fieldset>
+        <legend>Type</legend>
+        <label class="radio" style="display:inline-flex;align-items:center;gap:0.5rem;margin-right:1rem;">
+          <input type="radio" name="is_translation" value="false" checked>
+          Original version
+        </label>
+        <label class="radio" style="display:inline-flex;align-items:center;gap:0.5rem;">
+          <input type="radio" name="is_translation" value="true">
+          Translation / Fan-made translation
+        </label>
+      </fieldset>
+
+      <label for="author">Author / Creator</label>
+      <input id="author" name="author">
+
+      <label for="description">Description / Notes</label>
+      <textarea id="description" name="description" rows="4"></textarea>
+
+      <label for="source_url">Source URL (optional)</label>
+      <input id="source_url" name="source_url" type="url">
+
+      <hr style="border-color:var(--border);margin:1.25rem 0;">
+
+      <label for="file">Upload File (optional if external link provided)</label>
+      <input id="file" name="file" type="file">
+      <div class="upload-progress" hidden>
+        <progress class="upload-progress-bar" max="100" value="0" aria-label="File upload progress"></progress>
+        <span class="upload-progress-status" role="status" aria-live="polite"></span>
+      </div>
+
+      <label for="external_url">External Download Link (optional)</label>
+      <input id="external_url" name="external_url" type="url">
+
+      <hr style="border-color:var(--border);margin:1.25rem 0;">
+
+      <label for="contributor_name">Your Name / Alias</label>
+      <input id="contributor_name" name="contributor_name">
+
+      <label for="contributor_contact">Email / Discord Contact</label>
+      <input id="contributor_contact" name="contributor_contact">
+
+      <div class="checkbox">
+        <input id="anonymous" name="anonymous" type="checkbox" value="true">
+        <label for="anonymous">Appear anonymously on public credits</label>
+      </div>
+
+      <div class="actions" style="margin-top:1.25rem;">
+        <button type="submit" class="button">Submit Contribution</button>
+      </div>
+    </form>
+  </div>
+{% endblock %}

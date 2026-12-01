@@ -1,0 +1,35 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">Contributors</h1>
+  <p class="page-subtitle">
+    These submissions have been accepted into the archive. Anonymous contributors are shown as “Anonymous”.
+  </p>
+
+  {% if contributors %}
+    <div class="table-wrap">
+      <table class="data-table contributors-table">
+        <thead>
+          <tr>
+            <th class="col-contributor">Contributor</th>
+            <th class="col-kind">Contribution Type</th>
+            <th class="col-title">Title</th>
+            <th class="col-date">Date</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for c in contributors %}
+            <tr>
+              <td class="col-contributor">{{ c.name }}</td>
+              <td class="col-kind">{{ c.kind_label }}</td>
+              <td class="col-title">{{ c.title }}</td>
+              <td class="col-date">{{ c.date.strftime('%Y-%m-%d %H:%M UTC') }}</td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <p class="empty-state">No accepted contributions yet.</p>
+  {% endif %}
+{% endblock %}

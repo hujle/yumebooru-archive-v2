@@ -1,0 +1,49 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">Manage Games</h1>
+  <div class="actions">
+    <a class="button" href="/admin/games/new">New Game</a>
+    <a class="button secondary" href="/spreadsheet">View Spreadsheet</a>
+  </div>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th class="col-game-title">Title</th>
+          <th class="col-engine">Default Engine</th>
+          <th class="col-alts">Alternative Titles</th>
+          <th class="col-author">Author</th>
+          <th class="col-year">Release Year</th>
+          <th class="col-status">Status</th>
+          <th class="col-versions">Versions</th>
+          <th class="col-actions">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for game in games %}
+          <tr>
+            <td class="col-game-title"><a href="/games/{{ game.id }}">{{ game.title }}</a></td>
+            <td class="col-engine">{{ game.engine or '—' }}</td>
+            <td class="col-alts">{{ game.alt_titles or '—' }}</td>
+            <td class="col-author">{{ game.author or '—' }}</td>
+            <td class="col-year">{{ game.release_year or '—' }}</td>
+            <td class="col-status"><span class="badge {{ game.status.value|lower }}">{{ game.status.value }}</span></td>
+            <td class="col-versions">{{ game.versions|length }}</td>
+            <td class="col-actions">
+            <div class="row-actions">
+              <a class="button small secondary" href="/admin/games/{{ game.id }}/versions">Versions</a>
+              <a class="button small secondary" href="/admin/games/{{ game.id }}/edit">Edit</a>
+              <form method="post" action="/admin/games/{{ game.id }}/delete" data-confirm="Delete {{ game.title }}?" style="display:inline;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="button small danger">Delete</button>
+              </form>
+            </div>
+          </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+{% endblock %}

@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">Browse Archive{% if path %}: {{ path }}{% endif %}</h1>
+
+  <div class="actions">
+    <a class="button secondary" href="/browse">Root</a>
+    {% if parent is not none %}
+      <a class="button secondary" href="/browse?path={{ parent }}">← Up</a>
+    {% endif %}
+  </div>
+
+  <div class="card">
+    <ul class="directory-list">
+      {% for d in dirs %}
+        <li>
+          <div class="name">
+            📁 <a href="/browse?path={{ d.path }}">{{ d.name }}</a>
+          </div>
+        </li>
+      {% endfor %}
+
+      {% for f in files %}
+        <li class="file-row">
+          <div class="file-main">
+            <div class="name">
+              📄 <span class="file-name-trigger" hx-get="/file-info?path={{ f.path }}" hx-target="#file-info" hx-trigger="click" onclick="document.getElementById('file-info').style.display='block';">{{ f.name }}</span>
+            </div>
+            <div class="file-actions">
+              <span class="file-size">{{ f.size|format_bytes }}</span>
+              <a class="button small" href="/download/{{ f.path }}">Download</a>
+            </div>
+          </div>
+        </li>
+      {% endfor %}
+    </ul>
+
+    {% if not dirs and not files %}
+      <p class="empty-state">This directory is empty.</p>
+    {% endif %}
+  </div>
+
+  <div id="file-info" class="file-info-panel" style="display:none;">
+    <div class="file-info-header">
+      <strong>File Info</strong>
+      <button type="button" class="button small secondary" onclick="document.getElementById('file-info').style.display='none'">Close</button>
+    </div>
+    <div class="file-info-body">
+      <p class="empty-state">Click a file name to view checksums.</p>
+    </div>
+  </div>
+{% endblock %}

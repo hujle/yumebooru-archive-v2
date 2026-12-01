@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">Changelog</h1>
+  <p class="page-subtitle">
+    <a href="/changelog.rss">Subscribe via RSS</a>
+  </p>
+
+  {% if entries %}
+    <div class="card">
+      <ul class="changelog-list">
+        {% for entry in entries %}
+          <li class="changelog-entry">
+            <div class="changelog-entry-details">
+              <span class="badge {{ entry.action.value|lower }}">{{ entry.action.value|title }}</span>
+              <strong>{{ entry.title }}</strong>
+              {% if entry.version_str %}v{{ entry.version_str }}{% endif %}
+            </div>
+            <time class="entry-timestamp changelog-entry-date" datetime="{{ entry.created_at.isoformat() }}">
+              <span>{{ entry.created_at.strftime('%Y-%m-%d') }}</span>
+              <span>{{ entry.created_at.strftime('%H:%M UTC') }}</span>
+            </time>
+          </li>
+        {% endfor %}
+      </ul>
+    </div>
+  {% else %}
+    <p class="empty-state">No changelog entries yet.</p>
+  {% endif %}
+{% endblock %}

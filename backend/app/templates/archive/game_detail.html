@@ -1,0 +1,54 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">{{ game.title }}</h1>
+
+  <div class="card">
+    {% if game.alt_titles %}<p><strong>Alternative Titles:</strong> {{ game.alt_titles }}</p>{% endif %}
+    {% if game.engine %}<p><strong>Default Game Engine:</strong> {{ game.engine }}</p>{% endif %}
+    {% if game.author %}<p><strong>Author:</strong> {{ game.author }}</p>{% endif %}
+    {% if game.release_year %}<p><strong>Release Year:</strong> {{ game.release_year }}</p>{% endif %}
+    {% if game.description %}<p>{{ game.description }}</p>{% endif %}
+    <p><span class="badge {{ game.status.value|lower }}">{{ game.status.value }}</span></p>
+  </div>
+
+  <h2>Versions</h2>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>Version</th>
+          <th>Engine</th>
+          <th>Language</th>
+          <th>File Size</th>
+          <th>Status</th>
+          <th>Download</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for v in game.versions %}
+          <tr>
+            <td>{{ v.version or '—' }}</td>
+            <td>{{ v.engine or game.engine or '—' }}</td>
+            <td>{{ v.language or '—' }}</td>
+            <td>{{ v.file_size|format_bytes if v.file_size else '—' }}</td>
+            <td><span class="badge {{ v.status.value|lower }}">{{ v.status.value }}</span></td>
+            <td>
+              {% if v.file_path %}
+                <a class="button small" href="/download/{{ v.file_path }}">Download</a>
+              {% elif v.download_url %}
+                <a class="button small" href="{{ v.download_url }}" target="_blank">External</a>
+              {% else %}
+                —
+              {% endif %}
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="actions">
+    <a class="button secondary" href="/spreadsheet">Back to Spreadsheet</a>
+  </div>
+{% endblock %}

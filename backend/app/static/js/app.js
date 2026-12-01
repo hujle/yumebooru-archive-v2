@@ -1,0 +1,178 @@
+function updateToggleIcon(theme) {
+  const btn = document.getElementById('theme-toggle');
+  if (!btn) return;
+  const icon = btn.querySelector('i');
+  if (icon) icon.className = `fas fa-${theme === 'dark' ? 'moon' : 'sun'}`;
+  btn.setAttribute('title', theme === 'dark' ? 'Switch to light theme' : 'Switch to dark theme');
+  btn.setAttribute('aria-label', btn.getAttribute('title'));
+}
+
+updateToggleIcon(document.documentElement.getAttribute('data-theme') || 'dark');
+
+document.addEventListener('click', (e) => {
+  const toggle = e.target.closest('#theme-toggle');
+  if (!toggle) return;
+  const root = document.documentElement;
+  const current = root.getAttribute('data-theme') || 'dark';
+  const next = current === 'dark' ? 'light' : 'dark';
+  root.setAttribute('data-theme', next);
+  localStorage.setItem('theme', next);
+  updateToggleIcon(next);
+});
+
+(function initNavToggle() {
+  const navToggle = document.getElementById('nav-toggle');
+  const nav = document.querySelector('nav.nav-links');
+  if (!navToggle || !nav) return;
+  navToggle.addEventListener('click', (e) => {
+    e.preventDefault();
+    e.stopPropagation();
+    const open = nav.classList.toggle('open');
+    navToggle.setAttribute('aria-expanded', String(open));
+    navToggle.setAttribute('aria-label', open ? 'Close navigation' : 'Open navigation');
+  });
+  document.addEventListener('click', (e) => {
+    if (nav.classList.contains('open') && !nav.contains(e.target) && !navToggle.contains(e.target)) {
+      nav.classList.remove('open');
+      navToggle.setAttribute('aria-expanded', 'false');
+      navToggle.setAttribute('aria-label', 'Open navigation');
+    }
+  });
+})();
+
+document.addEventListener('DOMContentLoaded', () => {
+  document.querySelectorAll('form[enctype="multipart/form-data"]').forEach(form => {
+    const fileInput = form.querySelector('input[type="file"]');
+    const progressContainer = form.querySelector('.upload-progress');
+    const progressBar = form.querySelector('.upload-progress-bar');
+    const progressStatus = form.querySelector('.upload-progress-status');
+    if (!fileInput || !progressContainer || !progressBar || !progressStatus) return;
+
+    form.addEventListener('submit', event => {
+      if (!fileInput.files.length || form.dataset.uploading === 'true') return;
+
+      event.preventDefault();
+      form.dataset.uploading = 'true';
+      form.setAttribute('aria-busy', 'true');
+      progressContainer.hidden = false;
+      progressBar.hidden = false;
+      progressBar.value = 0;
+      progressStatus.setAttribute('role', 'status');
+      progressStatus.textContent = 'Uploading file…';
+      const submitButtons = [...form.querySelectorAll('button[type="submit"], input[type="submit"]')];
+      submitButtons.forEach(button => { button.disabled = true; });
+
+      const xhr = new XMLHttpRequest();
+      xhr.open((form.method || 'POST').toUpperCase(), form.action || window.location.href);
+      xhr.upload.addEventListener('progress', uploadEvent => {
+        if (!uploadEvent.lengthComputable || !uploadEvent.total) {
+          progressBar.removeAttribute('value');
+          progressStatus.textContent = 'Uploading file…';
+          return;
+        }
+        const percent = Math.min(100, Math.floor(uploadEvent.loaded / uploadEvent.total * 100));
+        progressBar.value = percent;
+        progressStatus.textContent = `Uploading file… ${percent}%`;
+      });
+      xhr.upload.addEventListener('load', () => {
+        progressBar.value = 100;
+        progressStatus.textContent = 'Upload sent. Processing on server…';
+      });
+      xhr.addEventListener('load', () => {
+        if (xhr.status >= 200 && xhr.status < 300 &&
+            (xhr.getResponseHeader('content-type') || '').includes('text/html')) {
+          const responseUrl = new URL(xhr.responseURL, window.location.href);
+          window.history.replaceState(window.history.state, '', responseUrl.href);
+          document.open();
+          document.write(xhr.responseText);
+          document.close();
+          return;
+        }
+
+        let detail = '';
+        try {
+          const response = JSON.parse(xhr.responseText);
+          if (typeof response.detail === 'string') detail = ` ${response.detail}`;
+        } catch {
+          // Non-JSON error responses are reported by status code below.
+        }
+        progressBar.hidden = true;
+        progressContainer.hidden = false;
+        progressStatus.textContent = xhr.status
+          ? `Upload failed (HTTP ${xhr.status}).${detail}`
+          : 'Upload failed. Check your connection and try again.';
+        progressStatus.setAttribute('role', 'alert');
+        form.removeAttribute('aria-busy');
+        delete form.dataset.uploading;
+        submitButtons.forEach(button => { button.disabled = false; });
+      });
+      xhr.addEventListener('error', () => {
+        progressBar.hidden = true;
+        progressContainer.hidden = false;
+        progressStatus.textContent = 'Upload failed. Check your connection and try again.';
+        progressStatus.setAttribute('role', 'alert');
+        form.removeAttribute('aria-busy');
+        delete form.dataset.uploading;
+        submitButtons.forEach(button => { button.disabled = false; });
+      });
+      xhr.addEventListener('abort', () => {
+        progressBar.hidden = true;
+        progressContainer.hidden = false;
+        progressStatus.textContent = 'Upload canceled.';
+        progressStatus.setAttribute('role', 'status');
+        form.removeAttribute('aria-busy');
+        delete form.dataset.uploading;
+        submitButtons.forEach(button => { button.disabled = false; });
+      });
+      xhr.send(new FormData(form));
+    });
+  });
+
+  // Copy magnet link helper
+  document.querySelectorAll('[data-copy]').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const text = btn.getAttribute('data-copy');
+      try {
+        await navigator.clipboard.writeText(text);
+        const old = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(() => btn.textContent = old, 1200);
+      } catch (err) {
+        console.error('Copy failed', err);
+      }
+    });
+  });
+
+  // Confirm destructive actions
+  document.querySelectorAll('[data-confirm]').forEach(el => {
+    el.addEventListener('submit', (e) => {
+      const msg = el.getAttribute('data-confirm');
+      if (!confirm(msg)) e.preventDefault();
+    });
+  });
+
+document.addEventListener('htmx:afterSwap', (e) => {
+    if (e.detail.target.id === 'file-info') {
+      e.detail.target.style.display = 'block';
+    }
+  });
+});
+
+function attachCopyButtons() {
+  document.querySelectorAll('[data-copy]').forEach(btn => {
+    if (btn.dataset.copyBound) return;
+    btn.dataset.copyBound = 'true';
+    btn.addEventListener('click', async () => {
+      const text = btn.getAttribute('data-copy');
+      try {
+        await navigator.clipboard.writeText(text);
+        const old = btn.textContent;
+        btn.textContent = 'Copied!';
+        setTimeout(() => btn.textContent = old, 1200);
+      } catch (err) {
+        console.error('Copy failed', err);
+      }
+    });
+  });
+}
+attachCopyButtons();

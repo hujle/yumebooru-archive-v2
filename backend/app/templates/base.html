@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>{{ title }} — {{ config.app_name }}</title>
+  <script>
+    (() => {
+      const saved = localStorage.getItem('theme');
+      const prefersDark = window.matchMedia('(prefers-color-scheme: dark)').matches;
+      document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
+    })();
+  </script>
+  <link rel="stylesheet" href="/static/css/style.css">
+  <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
+  <script src="https://unpkg.com/htmx.org@1.9.12" crossorigin="anonymous"></script>
+  <script defer src="https://cdn.jsdelivr.net/npm/alpinejs@3.14.3/dist/cdn.min.js" crossorigin="anonymous"></script>
+  <script src="/static/js/app.js" defer></script>
+  {% block head %}{% endblock %}
+</head>
+<body>
+  <header class="site-header">
+    <div class="container">
+      <div class="header-actions">
+        <button type="button" id="nav-toggle" aria-label="Open navigation" aria-expanded="false">☰</button>
+      </div>
+      <nav class="nav-links">
+        <a href="/">Home</a>
+        <a href="/spreadsheet">Spreadsheet</a>
+        <a href="/browse">Browse</a>
+        <a href="/changelog">Changelog</a>
+        <a href="/contributors">Contributors</a>
+        <a href="/submit">Submit</a>
+        <a href="/about">About</a>
+        {% if request.state.user %}
+          <a href="/admin/dashboard">Admin</a>
+          <a href="/logout">Logout ({{ request.state.user.username }})</a>
+        {% endif %}
+      </nav>
+      <div class="header-actions theme-toggle-wrap">
+        <button type="button" id="theme-toggle" aria-label="Toggle theme" title="Toggle theme">
+          <i class="fas fa-moon" aria-hidden="true"></i>
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    {% block content %}{% endblock %}
+  </main>
+
+  <footer class="site-footer">
+    <div class="container footer-bar">
+      <nav class="footer-links" aria-label="Footer links">
+        <a href="https://yumeboo.ru" target="_blank" rel="noopener noreferrer" aria-label="Yumebooru" title="Yumebooru">
+          <i class="fas fa-globe" aria-hidden="true"></i>
+        </a>
+        <a href="https://discord.gg/Y2gkyh7CPf" target="_blank" rel="noopener noreferrer" aria-label="Discord Server" title="Discord Server">
+          <i class="fab fa-discord" aria-hidden="true"></i>
+        </a>
+        <a href="https://twitter.com/yumebooru" target="_blank" rel="noopener noreferrer" aria-label="Twitter" title="Twitter">
+          <i class="fab fa-twitter" aria-hidden="true"></i>
+        </a>
+        <a href="mailto:admin@yumeboo.ru" aria-label="Send Email" title="Send Email">
+          <i class="fas fa-envelope" aria-hidden="true"></i>
+        </a>
+      </nav>
+    </div>
+  </footer>
+
+  {% block scripts %}{% endblock %}
+</body>
+</html>

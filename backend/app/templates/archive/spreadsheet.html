@@ -1,0 +1,30 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">Archive Spreadsheet</h1>
+
+  <div class="search-bar">
+    <input id="search" name="q" type="search" placeholder="Search title, alt titles, author, version, language…"
+           value="{{ q }}" autofocus
+           hx-get="/spreadsheet" hx-target="#spreadsheet-table" hx-trigger="keyup changed delay:250ms, search"
+           hx-push-url="true" hx-indicator="#table-indicator"
+           hx-vals='js:{"missing_only": document.getElementById("missing_only").checked ? "1" : ""}'
+           hx-swap="innerHTML">
+    <a class="button secondary" href="/spreadsheet.csv{% if missing_only %}?missing_only=1{% endif %}{% if q %}{% if missing_only %}&{% else %}?{% endif %}q={{ q }}{% endif %}">Export CSV</a>
+    <label class="checkbox" style="align-items:center; margin-left:auto;">
+      <input type="checkbox" id="missing_only" name="missing_only" value="1"
+             {% if missing_only %}checked{% endif %}
+             hx-get="/spreadsheet" hx-target="#spreadsheet-table" hx-trigger="change"
+             hx-push-url="true"
+             hx-vals='js:{"q": document.getElementById("search").value}'
+             hx-swap="innerHTML">
+      <span>Show Missing Only</span>
+    </label>
+  </div>
+
+  <span id="table-indicator" class="htmx-indicator" style="color:var(--accent-2);">Loading…</span>
+
+  <div id="spreadsheet-table" class="table-wrap">
+    {% include "archive/_spreadsheet_table.html" %}
+  </div>
+{% endblock %}

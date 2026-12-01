@@ -1,0 +1,52 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">Manage Users</h1>
+  <div class="actions">
+    <a class="button" href="/admin/users/new">New User</a>
+  </div>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th class="col-user">Username</th>
+          <th class="col-email">Email</th>
+          <th class="col-active">Active</th>
+          <th class="col-perms">Permissions</th>
+          <th class="col-actions">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for u in users %}
+          <tr>
+            <td class="col-user">{{ u.username }}{% if u.is_superadmin %} <span class="badge archived">superadmin</span>{% endif %}</td>
+            <td class="col-email">{{ u.email }}</td>
+            <td class="col-active">{% if u.is_active %}Yes{% else %}No{% endif %}</td>
+            <td class="col-perms">
+              {% set perms = u.permission_list() %}
+              {% if perms %}
+                <div class="permission-tags">
+                  {% for perm in perms %}
+                    <span class="badge archived" title="{{ perm }}">{{ perm|replace('can_', '')|replace('_', ' ')|title }}</span>
+                  {% endfor %}
+                </div>
+              {% else %}
+                —
+              {% endif %}
+            </td>
+            <td class="col-actions">
+            <div class="row-actions">
+              <a class="button small secondary" href="/admin/users/{{ u.id }}/edit">Edit</a>
+              <form method="post" action="/admin/users/{{ u.id }}/delete" data-confirm="Delete user {{ u.username }}?" style="display:inline;">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <button type="submit" class="button small danger">Delete</button>
+              </form>
+            </div>
+          </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+{% endblock %}

@@ -1,0 +1,40 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">Submissions</h1>
+
+  <div class="table-wrap">
+    <table class="data-table submissions-table">
+      <thead>
+        <tr>
+          <th class="col-id">ID</th>
+          <th class="col-kind">Kind</th>
+          <th class="col-title">Title</th>
+          <th class="col-version">Version</th>
+          <th class="col-lang">Language</th>
+          <th class="col-status">Status</th>
+          <th class="col-anon">Anonymous</th>
+          <th class="col-submitted">Submitted</th>
+          <th class="col-actions">Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for s in submissions %}
+          <tr>
+            <td class="col-id">#{{ s.id }}</td>
+            <td class="col-kind">{{ s.kind.value|replace('_', ' ')|title }}</td>
+            <td class="col-title">{{ s.title }}</td>
+            <td class="col-version">{{ s.version or '—' }}</td>
+            <td class="col-lang">{{ s.language or '—' }}</td>
+            <td class="col-status"><span class="badge {{ s.status.value|lower }}">{{ s.status.value }}</span></td>
+            <td class="col-anon">{% if s.anonymous %}Yes{% else %}No{% endif %}</td>
+            <td class="col-submitted">{{ s.created_at.strftime('%Y-%m-%d %H:%M UTC') }}</td>
+            <td class="col-actions">
+              <a class="button small" href="/admin/submissions/{{ s.id }}/review">Review</a>
+            </td>
+          </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+{% endblock %}

@@ -1,0 +1,44 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">{{ title }}</h1>
+
+  <div class="card" style="max-width:560px;">
+    <form method="post" action="{% if edit_user %}/admin/users/{{ edit_user.id }}{% else %}/admin/users{% endif %}" class="form-stacked">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+      <label for="username">Username</label>
+      <input id="username" name="username" required value="{{ edit_user.username if edit_user else '' }}">
+
+      <label for="email">Email</label>
+      <input id="email" name="email" type="email" required value="{{ edit_user.email if edit_user else '' }}">
+
+      <label for="password">Password{% if edit_user %} (leave blank to keep current){% endif %}</label>
+      <input id="password" name="password" type="password" {% if not edit_user %}required{% endif %} minlength="8">
+
+      <div class="checkbox">
+        <input id="is_active" name="is_active" type="checkbox" value="true"
+          {% if edit_user and edit_user.is_active %}checked{% endif %}
+        >
+        <label for="is_active">Active</label>
+      </div>
+
+      <label style="margin-top:1rem;">Permissions</label>
+      <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:0.5rem;">
+        {% for perm in permission_names %}
+          <div class="checkbox">
+            <input id="perm_{{ perm }}" name="permissions" type="checkbox" value="{{ perm }}"
+              {% if edit_user and edit_user.has_permission_name(perm) %}checked{% endif %}
+            >
+            <label for="perm_{{ perm }}">{{ perm|replace('_', ' ')|title }}</label>
+          </div>
+        {% endfor %}
+      </div>
+
+      <div class="actions" style="margin-top:1.25rem;">
+        <button type="submit" class="button">Save</button>
+        <a class="button secondary" href="/admin/users">Cancel</a>
+      </div>
+    </form>
+  </div>
+{% endblock %}

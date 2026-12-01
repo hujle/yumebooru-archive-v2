@@ -1,0 +1,1160 @@
+from __future__ import annotations
+
+import shutil
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
+from fastapi.responses import HTMLResponse, RedirectResponse
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.config import settings
+from app.dependencies import PermissionChecker, csrf_guard, get_db_session
+from app.models import (
+    ChangelogAction,
+    Fangame,
+    FangameStatus,
+    FangameVersion,
+    Submission,
+    SubmissionStatus,
+    User,
+    VersionStatus,
+    now_utc,
+)
+from app.permissions import (
+    PERM_ADD_ENTRIES,
+    PERM_DELETE_ENTRIES,
+    PERM_EDIT_ENTRIES,
+    PERM_MANAGE_USERS,
+    PERM_REGENERATE_TORRENT,
+    PERM_REVIEW_CONTRIBUTIONS,
+    PERM_UPLOAD_FILES,
+    names_to_permissions,
+    permissions_to_names,
+)
+from app.schemas import (
+    FangameCreate,
+    FangameUpdate,
+    FangameVersionCreate,
+    FangameVersionUpdate,
+    SubmissionReview,
+    UserCreate,
+    UserUpdate,
+)
+from app.services.changelog import build_summary, log_change
+from app.services.filesystem import _safe_realpath, compute_checksums, is_path_within_archive
+from app.services.game_engines import add_game_engine, list_game_engines
+from app.services.metrics import refresh_archive_metrics
+from app.services.storage import (
+    build_canonical_directory,
+    move_to_canonical,
+    refresh_file_metadata,
+    remove_version_files,
+    sanitize_name,
+    save_upload,
+)
+from app.services.torrent import regenerate_master_torrent
+
+
+class UploadTooLargeError(Exception):
+    pass
+
+router = APIRouter(prefix="/admin", tags=["admin"])
+
+
+def _get_user_or_404(db: Session, user_id: int) -> User:
+    user = db.get(User, user_id)
+    if not user:
+        raise HTTPException(status_code=404, detail="User not found")
+    return user
+
+
+def _get_game_or_404(db: Session, game_id: int) -> Fangame:
+    game = db.get(Fangame, game_id)
+    if not game:
+        raise HTTPException(status_code=404, detail="Game not found")
+    return game
+
+
+def _get_version_or_404(db: Session, version_id: int) -> FangameVersion:
+    version = db.get(FangameVersion, version_id)
+    if not version:
+        raise HTTPException(status_code=404, detail="Version not found")
+    return version
+
+
+def _get_version_for_game_or_404(
+    db: Session, game_id: int, version_id: int
+) -> FangameVersion:
+    version = _get_version_or_404(db, version_id)
+    if version.fangame_id != game_id:
+        raise HTTPException(status_code=404, detail="Version not found for this game")
+    return version
+
+
+def _get_submission_or_404(db: Session, submission_id: int) -> Submission:
+    sub = db.get(Submission, submission_id)
+    if not sub:
+        raise HTTPException(status_code=404, detail="Submission not found")
+    return sub
+
+
+def _find_games_by_title(db: Session, title: str) -> list[Fangame]:
+    normalized_title = title.strip().casefold()
+    if not normalized_title:
+        return []
+    games = db.execute(select(Fangame)).unique().scalars().all()
+    return [
+        game
+        for game in games
+        if game.title.strip().casefold() == normalized_title
+        or any(
+            alt_title.casefold() == normalized_title
+            for alt_title in game.alt_titles_list
+        )
+    ]
+
+
+def _resolve_game_search(db: Session, search: str) -> Fangame:
+    title, marker, id_suffix = search.rpartition(" (#")
+    if marker and id_suffix.endswith(")") and id_suffix[:-1].isdigit():
+        game = _get_game_or_404(db, int(id_suffix[:-1]))
+        if game.title.strip().casefold() != title.strip().casefold():
+            raise HTTPException(status_code=400, detail="Invalid target game")
+        return game
+
+    matches = _find_games_by_title(db, search)
+    if len(matches) > 1:
+        raise HTTPException(
+            status_code=400,
+            detail="Multiple games match this title. Select a specific target game.",
+        )
+    if not matches:
+        raise HTTPException(status_code=400, detail="Target game not found")
+    return matches[0]
+
+
+def _archive_directory_is_shared(
+    db: Session,
+    version: FangameVersion,
+    *,
+    excluding_version_ids: set[int],
+) -> bool:
+    if not version.file_path:
+        return False
+    version_directory = Path(version.file_path).parent
+    other_paths = db.execute(
+        select(FangameVersion.file_path).where(
+            FangameVersion.id.not_in(excluding_version_ids),
+            FangameVersion.file_path.is_not(None),
+        )
+    ).scalars()
+    return any(
+        file_path is not None and Path(file_path).parent == version_directory
+        for file_path in other_paths
+    )
+
+
+def _apply_upload_to_version(
+    db: Session,
+    game: Fangame,
+    v: FangameVersion,
+    file: UploadFile | None,
+    changes: dict[str, str],
+) -> None:
+    if not file or not file.filename:
+        return
+    try:
+        save_upload(file, game, v, replace_existing=True)
+    except (ValueError, UploadTooLargeError) as exc:
+        db.rollback()
+        raise HTTPException(status_code=413, detail=str(exc))
+    changes["file"] = v.file_path or "uploaded"
+    changes["md5"] = v.md5 or "n/a"
+    changes["sha256"] = v.sha256 or "n/a"
+
+
+def _recalc_game_status(game: Fangame) -> None:
+    statuses = {v.status for v in game.versions}
+    if not statuses:
+        game.status = FangameStatus.MISSING
+    elif statuses == {VersionStatus.ARCHIVED}:
+        game.status = FangameStatus.ARCHIVED
+    elif statuses == {VersionStatus.MISSING}:
+        game.status = FangameStatus.MISSING
+    else:
+        game.status = FangameStatus.MIXED
+
+
+def _migrate_game_files(db: Session, game: Fangame, old_title: str) -> list[str]:
+    migrated_versions = []
+    versions = (
+        db.execute(
+            select(FangameVersion).where(FangameVersion.fangame_id == game.id)
+        )
+        .unique()
+        .scalars()
+        .all()
+    )
+    for version in versions:
+        if version.file_path:
+            moved = move_to_canonical(
+                version,
+                old_title,
+                version.version,
+                version.language,
+                version.is_translation,
+                new_game_name=game.title,
+            )
+            if moved:
+                migrated_versions.append(version.version)
+    return migrated_versions
+
+
+@router.get("/dashboard", response_class=HTMLResponse)
+def dashboard(
+    request: Request,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_ADD_ENTRIES)),
+):
+    from app.main import templates
+
+    total_users = db.execute(select(User)).unique().scalars().all().__len__()
+    total_games = db.execute(select(Fangame)).unique().scalars().all().__len__()
+    total_subs = db.execute(
+        select(Submission).where(Submission.status == SubmissionStatus.PENDING)
+    ).unique().scalars().all().__len__()
+    return templates.TemplateResponse(
+        "admin/dashboard.html",
+        {
+            "request": request,
+            "user": user,
+            "title": "Admin Dashboard",
+            "total_users": total_users,
+            "total_games": total_games,
+            "pending_submissions": total_subs,
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+# -------------------------------
+# User management
+# -------------------------------
+@router.get("/users", response_class=HTMLResponse)
+def users_list(
+    request: Request,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_MANAGE_USERS)),
+):
+    from app.main import templates
+
+    users = db.execute(select(User).order_by(User.username)).unique().scalars().all()
+    return templates.TemplateResponse(
+        "admin/users.html",
+        {
+            "request": request,
+            "user": user,
+            "title": "Manage Users",
+            "users": users,
+            "permission_names": list(permissions_to_names(0xFF)),
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.get("/users/new", response_class=HTMLResponse)
+def user_new_form(
+    request: Request,
+    user: User = Depends(PermissionChecker(PERM_MANAGE_USERS)),
+):
+    from app.main import templates
+
+    return templates.TemplateResponse(
+        "admin/user_form.html",
+        {
+            "request": request,
+            "user": user,
+            "title": "New User",
+            "edit_user": None,
+            "permission_names": list(permissions_to_names(0xFF)),
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.post("/users")
+def user_create(
+    request: Request,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_MANAGE_USERS)),
+    username: str = Form(...),
+    email: str = Form(...),
+    password: str = Form(...),
+    is_active: bool = Form(False),
+    permissions: list[str] = Form(default_factory=list),
+):
+    from app.auth import hash_password
+
+    if db.execute(select(User).where(User.username == username)).scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="Username taken")
+    if db.execute(select(User).where(User.email == email)).scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="Email already in use")
+    if len(password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+    new_user = User(
+        username=username,
+        email=email,
+        password_hash=hash_password(password),
+        is_active=is_active,
+        permissions=names_to_permissions(permissions),
+    )
+    db.add(new_user)
+    db.commit()
+    return RedirectResponse(url="/admin/users", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.get("/users/{user_id}/edit", response_class=HTMLResponse)
+def user_edit_form(
+    request: Request,
+    user_id: int,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_MANAGE_USERS)),
+):
+    from app.main import templates
+
+    edit_user = _get_user_or_404(db, user_id)
+    return templates.TemplateResponse(
+        "admin/user_form.html",
+        {
+            "request": request,
+            "user": user,
+            "title": "Edit User",
+            "edit_user": edit_user,
+            "permission_names": list(permissions_to_names(0xFF)),
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.post("/users/{user_id}")
+def user_update(
+    request: Request,
+    user_id: int,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_MANAGE_USERS)),
+    username: str = Form(...),
+    email: str = Form(...),
+    password: str | None = Form(None),
+    is_active: bool = Form(False),
+    permissions: list[str] = Form(default_factory=list),
+):
+    from app.auth import hash_password
+
+    edit_user = _get_user_or_404(db, user_id)
+    if db.execute(
+        select(User).where(User.username == username, User.id != edit_user.id)
+    ).scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="Username taken")
+    if db.execute(
+        select(User).where(User.email == email, User.id != edit_user.id)
+    ).scalar_one_or_none():
+        raise HTTPException(status_code=400, detail="Email already in use")
+    if password and len(password) < 8:
+        raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+    edit_user.username = username
+    edit_user.email = email
+    edit_user.is_active = is_active
+    edit_user.permissions = names_to_permissions(permissions)
+    if password:
+        edit_user.password_hash = hash_password(password)
+    db.commit()
+    return RedirectResponse(url="/admin/users", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/users/{user_id}/delete")
+def user_delete(
+    user_id: int,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_MANAGE_USERS)),
+):
+    target = _get_user_or_404(db, user_id)
+    if target.id == user.id:
+        raise HTTPException(status_code=400, detail="Cannot delete yourself")
+    if target.username == settings.admin_username:
+        raise HTTPException(status_code=400, detail="Cannot delete the pre-configured admin account")
+    db.delete(target)
+    db.commit()
+    return RedirectResponse(url="/admin/users", status_code=status.HTTP_303_SEE_OTHER)
+
+
+# -------------------------------
+# Fangame / version CRUD
+# -------------------------------
+@router.get("/games", response_class=HTMLResponse)
+def games_list(
+    request: Request,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_ADD_ENTRIES)),
+):
+    from app.main import templates
+
+    games = db.execute(select(Fangame).order_by(Fangame.title)).unique().scalars().all()
+    return templates.TemplateResponse(
+        "archive/games.html",
+        {
+            "request": request,
+            "user": user,
+            "title": "Manage Games",
+            "games": games,
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.get("/games/new", response_class=HTMLResponse)
+def game_new_form(
+    request: Request,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_ADD_ENTRIES)),
+):
+    from app.main import templates
+
+    return templates.TemplateResponse(
+        "archive/game_form.html",
+        {
+            "request": request,
+            "user": user,
+            "title": "New Game",
+            "game": None,
+            "engines": list_game_engines(db),
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.post("/games")
+def game_create(
+    request: Request,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_ADD_ENTRIES)),
+    title: str = Form(...),
+    engine: str | None = Form(None, max_length=120),
+    alt_titles: str | None = Form(None),
+    author: str | None = Form(None),
+    description: str | None = Form(None),
+    release_year: str | None = Form(None),
+    status_value: str = Form("MISSING"),
+):
+    release_year_int = int(release_year) if release_year and release_year.isdigit() else None
+    engine_name = add_game_engine(db, engine)
+    game = Fangame(
+        title=title,
+        engine=engine_name,
+        alt_titles=alt_titles,
+        author=author,
+        description=description,
+        release_year=release_year_int,
+        status=FangameStatus(status_value),
+    )
+    db.add(game)
+    db.commit()
+    log_change(
+        db,
+        action=ChangelogAction.ADDED,
+        fangame=game,
+        version=None,
+        summary=build_summary(ChangelogAction.ADDED, game, None),
+        staff=user,
+    )
+    return RedirectResponse(url=f"/admin/games/{game.id}/versions", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.get("/games/{game_id}/edit", response_class=HTMLResponse)
+def game_edit_form(
+    request: Request,
+    game_id: int,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_EDIT_ENTRIES)),
+):
+    from app.main import templates
+
+    game = _get_game_or_404(db, game_id)
+    return templates.TemplateResponse(
+        "archive/game_form.html",
+        {
+            "request": request,
+            "user": user,
+            "title": "Edit Game",
+            "game": game,
+            "engines": list_game_engines(db),
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.post("/games/{game_id}")
+def game_update(
+    request: Request,
+    game_id: int,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_EDIT_ENTRIES)),
+    title: str = Form(...),
+    engine: str | None = Form(None, max_length=120),
+    alt_titles: str | None = Form(None),
+    author: str | None = Form(None),
+    description: str | None = Form(None),
+    release_year: str | None = Form(None),
+    status_value: str = Form("MISSING"),
+):
+    release_year_int = int(release_year) if release_year and release_year.isdigit() else None
+    game = _get_game_or_404(db, game_id)
+    engine_name = add_game_engine(db, engine)
+    old_title = game.title
+    changes = {}
+    for field, new_val in [
+        ("title", title),
+        ("engine", engine_name),
+        ("alt_titles", alt_titles),
+        ("author", author),
+        ("description", description),
+        ("release_year", release_year_int),
+        ("status", status_value),
+    ]:
+        old = getattr(game, field)
+        if old != new_val:
+            changes[field] = f"{old} → {new_val}"
+            setattr(game, field, new_val)
+    if "status" in changes:
+        game.status = FangameStatus(status_value)
+
+    title_changed = old_title != game.title
+    if title_changed:
+        db.flush()
+        migrated_versions = _migrate_game_files(db, game, old_title)
+        if migrated_versions:
+            changes["file_path"] = f"migrated directories for versions: {', '.join(migrated_versions)}"
+
+    db.commit()
+    if changes:
+        log_change(
+            db,
+            action=ChangelogAction.UPDATED,
+            fangame=game,
+            version=None,
+            summary=build_summary(
+                ChangelogAction.UPDATED, game, None, changes
+            ),
+            staff=user,
+        )
+    refresh_archive_metrics(db)
+    return RedirectResponse(url="/admin/games", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.post("/games/{game_id}/delete")
+def game_delete(
+    game_id: int,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_DELETE_ENTRIES)),
+):
+    game = _get_game_or_404(db, game_id)
+    versions = db.execute(
+        select(FangameVersion).where(FangameVersion.fangame_id == game.id)
+    ).unique().scalars().all()
+    game_version_ids = {version.id for version in versions}
+    for version in versions:
+        if not _archive_directory_is_shared(
+            db, version, excluding_version_ids=game_version_ids
+        ):
+            remove_version_files(version)
+    log_change(
+        db,
+        action=ChangelogAction.REMOVED,
+        fangame=game,
+        version=None,
+        summary=build_summary(
+            ChangelogAction.REMOVED, game, None
+        ),
+        staff=user,
+    )
+    db.delete(game)
+    db.commit()
+    refresh_archive_metrics(db)
+    return RedirectResponse(url="/admin/games", status_code=status.HTTP_303_SEE_OTHER)
+
+
+@router.get("/games/{game_id}/versions", response_class=HTMLResponse)
+def versions_list(
+    request: Request,
+    game_id: int,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_ADD_ENTRIES)),
+):
+    from app.main import templates
+
+    game = _get_game_or_404(db, game_id)
+    return templates.TemplateResponse(
+        "archive/versions.html",
+        {
+            "request": request,
+            "user": user,
+            "title": f"Versions: {game.title}",
+            "game": game,
+            "versions": game.versions,
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.get("/games/{game_id}/versions/new", response_class=HTMLResponse)
+def version_new_form(
+    request: Request,
+    game_id: int,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_ADD_ENTRIES)),
+):
+    from app.main import templates
+
+    game = _get_game_or_404(db, game_id)
+    return templates.TemplateResponse(
+        "archive/version_form.html",
+        {
+            "request": request,
+            "user": user,
+            "title": f"New Version: {game.title}",
+            "game": game,
+            "version": None,
+            "engines": list_game_engines(db),
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.post("/games/{game_id}/versions")
+async def version_create(
+    request: Request,
+    game_id: int,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_ADD_ENTRIES)),
+    version: str = Form(...),
+    engine: str | None = Form(None, max_length=120),
+    language: str = Form(""),
+    is_translation: bool = Form(False),
+    download_url: str | None = Form(None),
+    release_year: str | None = Form(None),
+    status_value: str = Form("MISSING"),
+    file: UploadFile | None = File(None),
+):
+    release_year_int = int(release_year) if release_year and release_year.isdigit() else None
+    game = _get_game_or_404(db, game_id)
+    engine_name = add_game_engine(db, engine)
+    v = FangameVersion(
+        fangame_id=game.id,
+        engine=engine_name,
+        version=version,
+        language=language,
+        is_translation=is_translation,
+        download_url=download_url,
+        release_year=release_year_int,
+        status=VersionStatus(status_value),
+    )
+    db.add(v)
+    if not game.engine and engine_name:
+        game.engine = engine_name
+    db.flush()
+
+    changes: dict[str, str] = {}
+    _apply_upload_to_version(db, game, v, file, changes)
+    if not changes.get("file") and download_url:
+        v.status = VersionStatus.MISSING if status_value == "MISSING" else VersionStatus.ARCHIVED
+
+    _recalc_game_status(game)
+    db.commit()
+    log_change(
+        db,
+        action=ChangelogAction.ADDED,
+        fangame=game,
+        version=v,
+        summary=build_summary(ChangelogAction.ADDED, game, v, changes or None),
+        staff=user,
+    )
+    refresh_archive_metrics(db)
+    return RedirectResponse(
+        url=f"/admin/games/{game_id}/versions", status_code=status.HTTP_303_SEE_OTHER
+    )
+
+
+@router.get("/games/{game_id}/versions/{version_id}/edit", response_class=HTMLResponse)
+def version_edit_form(
+    request: Request,
+    game_id: int,
+    version_id: int,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_EDIT_ENTRIES)),
+):
+    from app.main import templates
+
+    game = _get_game_or_404(db, game_id)
+    version = _get_version_for_game_or_404(db, game_id, version_id)
+    return templates.TemplateResponse(
+        "archive/version_form.html",
+        {
+            "request": request,
+            "user": user,
+            "title": f"Edit Version: {game.title}",
+            "game": game,
+            "version": version,
+            "engines": list_game_engines(db),
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.post("/games/{game_id}/versions/{version_id}")
+async def version_update(
+    request: Request,
+    game_id: int,
+    version_id: int,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_EDIT_ENTRIES)),
+    version: str = Form(...),
+    engine: str | None = Form(None, max_length=120),
+    language: str = Form(""),
+    is_translation: bool = Form(False),
+    download_url: str | None = Form(None),
+    release_year: str | None = Form(None),
+    status_value: str = Form("MISSING"),
+    file: UploadFile | None = File(None),
+):
+    release_year_int = int(release_year) if release_year and release_year.isdigit() else None
+    game = _get_game_or_404(db, game_id)
+    v = _get_version_for_game_or_404(db, game_id, version_id)
+    engine_name = add_game_engine(db, engine)
+    old_status = v.status
+    old_version_str = v.version
+    old_language = v.language
+    old_is_translation = v.is_translation
+    changes: dict[str, str] = {}
+
+    # Simple metadata changes
+    fields = [
+        ("engine", engine_name),
+        ("version", version),
+        ("language", language),
+        ("is_translation", is_translation),
+        ("download_url", download_url),
+        ("release_year", release_year_int),
+    ]
+    for field, new_val in fields:
+        old = getattr(v, field)
+        if old != new_val:
+            changes[field] = f"{old} → {new_val}"
+            setattr(v, field, new_val)
+
+    # Canonical path migration when version or language changed
+    if old_version_str != v.version or old_language != v.language or old_is_translation != v.is_translation:
+        moved = move_to_canonical(v, game.title, old_version_str, old_language, old_is_translation)
+        if moved:
+            changes["file_path"] = f"migrated → {v.file_path}"
+
+    # Handle file upload / replacement
+    _apply_upload_to_version(db, game, v, file, changes)
+    if not changes.get("file"):
+        # Refresh existing metadata in case a migration happened or file was missing.
+        refresh_file_metadata(v)
+
+    if old_status.value != status_value:
+        changes["status"] = f"{old_status.value} → {status_value}"
+    v.status = VersionStatus(status_value)
+    db.flush()
+    _recalc_game_status(game)
+    db.commit()
+    if changes:
+        action = ChangelogAction.UPDATED
+        if old_status == VersionStatus.MISSING and v.status == VersionStatus.ARCHIVED:
+            action = ChangelogAction.FULFILLED
+        log_change(
+            db,
+            action=action,
+            fangame=game,
+            version=v,
+            summary=build_summary(action, game, v, changes),
+            staff=user,
+        )
+    refresh_archive_metrics(db)
+    return RedirectResponse(
+        url=f"/admin/games/{game_id}/versions", status_code=status.HTTP_303_SEE_OTHER
+    )
+
+
+@router.post("/games/{game_id}/versions/{version_id}/delete")
+def version_delete(
+    game_id: int,
+    version_id: int,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_DELETE_ENTRIES)),
+):
+    game = _get_game_or_404(db, game_id)
+    v = _get_version_for_game_or_404(db, game_id, version_id)
+    if not _archive_directory_is_shared(db, v, excluding_version_ids={v.id}):
+        remove_version_files(v)
+    log_change(
+        db,
+        action=ChangelogAction.REMOVED,
+        fangame=game,
+        version=v,
+        summary=build_summary(
+            ChangelogAction.REMOVED, game, v
+        ),
+        staff=user,
+    )
+    db.delete(v)
+    db.flush()
+    _recalc_game_status(game)
+    db.commit()
+    refresh_archive_metrics(db)
+    return RedirectResponse(
+        url=f"/admin/games/{game_id}/versions", status_code=status.HTTP_303_SEE_OTHER
+    )
+
+
+# -------------------------------
+# Submission review
+# -------------------------------
+@router.get("/submissions", response_class=HTMLResponse)
+def submissions_list(
+    request: Request,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_REVIEW_CONTRIBUTIONS)),
+):
+    from app.main import templates
+
+    subs = (
+        db.execute(
+            select(Submission).order_by(Submission.created_at.desc())
+        )
+        .unique()
+        .scalars()
+        .all()
+    )
+    games = db.execute(select(Fangame).order_by(Fangame.title)).unique().scalars().all()
+    return templates.TemplateResponse(
+        "admin/submissions.html",
+        {
+            "request": request,
+            "user": user,
+            "title": "Submissions",
+            "submissions": subs,
+            "games": games,
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.get("/submissions/{submission_id}/review", response_class=HTMLResponse)
+def review_form(
+    request: Request,
+    submission_id: int,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_REVIEW_CONTRIBUTIONS)),
+):
+    from app.main import templates
+
+    sub = _get_submission_or_404(db, submission_id)
+    games = db.execute(select(Fangame).order_by(Fangame.title)).unique().scalars().all()
+    # Build a readable example path for the reviewer based on submission metadata.
+    example_path = None
+    if sub.kind.value in ("NEW_VERSION", "TRANSLATION"):
+        target_title = sub.title
+        for g in games:
+            if g.title.lower() == sub.title.lower():
+                target_title = g.title
+                break
+        example_path = build_canonical_directory(
+            target_title, sub.version or "<version>", sub.language, sub.kind.value == "TRANSLATION"
+        )
+    elif sub.kind.value == "NEW_GAME":
+        example_path = build_canonical_directory(
+            sub.title, sub.version or "<version>", sub.language, False
+        )
+
+    return templates.TemplateResponse(
+        "admin/review_submission.html",
+        {
+            "request": request,
+            "user": user,
+            "title": "Review Submission",
+            "submission": sub,
+            "games": games,
+            "engines": list_game_engines(db),
+            "canonical_path_example": example_path,
+            "settings": settings,
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.post("/submissions/{submission_id}/review")
+def review_submission(
+    request: Request,
+    submission_id: int,
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_REVIEW_CONTRIBUTIONS)),
+    action: str = Form(...),
+    admin_notes: str | None = Form(None),
+    engine: str | None = Form(None, max_length=120),
+    fangame_id: str | None = Form(None),
+    fangame_search: str | None = Form(None),
+    language: str | None = Form(None),
+    is_translation: bool = Form(False),
+    version: str | None = Form(None),
+    release_year: str | None = Form(None),
+):
+    sub = _get_submission_or_404(db, submission_id)
+
+    if sub.status != SubmissionStatus.PENDING:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail=f"Submission is already {sub.status.value.lower()} and cannot be reviewed again.",
+        )
+
+    if action not in ("APPROVE", "REJECT"):
+        raise HTTPException(status_code=400, detail="Invalid action")
+
+    if action == "REJECT":
+        sub.admin_notes = admin_notes
+        sub.reviewed_by_id = user.id
+        sub.reviewed_at = now_utc()
+        sub.status = SubmissionStatus.REJECTED
+        db.commit()
+        return RedirectResponse(url="/admin/submissions", status_code=status.HTTP_303_SEE_OTHER)
+
+    # APPROVE path
+    if not user.has_permission(PERM_UPLOAD_FILES):
+        raise HTTPException(status_code=403, detail="Missing permission to upload/merge files")
+
+    if fangame_id and not fangame_id.isdigit():
+        raise HTTPException(status_code=400, detail="Invalid target game")
+
+    target_game: Fangame | None = (
+        _get_game_or_404(db, int(fangame_id)) if fangame_id else None
+    )
+    target_search = (fangame_search or "").strip()
+    if target_game is None:
+        if target_search:
+            target_game = _resolve_game_search(db, target_search)
+        else:
+            matches = _find_games_by_title(db, sub.title)
+            if len(matches) > 1:
+                raise HTTPException(
+                    status_code=400,
+                    detail="Multiple games match this title. Select a specific target game.",
+                )
+            if matches:
+                target_game = matches[0]
+
+    is_version_submission = sub.kind in (
+        "NEW_GAME",
+        "NEW_VERSION",
+        "TRANSLATION",
+    )
+    if sub.kind == "METADATA" and target_game is None:
+        raise HTTPException(
+            status_code=400,
+            detail="Select an existing target game before approving a metadata correction.",
+        )
+
+    release_year_int = int(release_year) if release_year and release_year.isdigit() else None
+    engine_value = (engine or sub.engine or "").strip() or None
+    version_value = version or sub.version or ""
+    language_value = language or sub.language or ""
+    is_trans = is_translation or sub.kind == "TRANSLATION"
+    existing_missing_version: FangameVersion | None = None
+    if target_game is not None:
+        matching_missing_versions = [
+            candidate
+            for candidate in db.execute(
+                select(FangameVersion).where(
+                    FangameVersion.fangame_id == target_game.id,
+                    FangameVersion.status == VersionStatus.MISSING,
+                )
+            ).scalars()
+            if candidate.version.strip().casefold() == version_value.strip().casefold()
+            and candidate.language.strip().casefold() == language_value.strip().casefold()
+            and candidate.is_translation == is_trans
+        ]
+        if len(matching_missing_versions) > 1:
+            raise HTTPException(
+                status_code=409,
+                detail="Multiple missing versions match this submission. Resolve the duplicate entries before approving it.",
+            )
+        if matching_missing_versions:
+            existing_missing_version = matching_missing_versions[0]
+
+    sub.admin_notes = admin_notes
+    sub.reviewed_by_id = user.id
+    sub.reviewed_at = now_utc()
+
+    # Move uploaded temp file into canonical archive path if present.
+    final_path: Path | None = None
+    if sub.file_path and is_version_submission:
+        source = Path(sub.file_path)
+        if source.exists():
+            target_title = target_game.title if target_game else sub.title
+            target_dir = build_canonical_directory(
+                target_title,
+                version_value,
+                language_value,
+                is_trans,
+            )
+            target_dir.mkdir(parents=True, exist_ok=True)
+            # Clear any previous contents to avoid collisions.
+            for item in target_dir.iterdir():
+                if item.is_file():
+                    item.unlink()
+                elif item.is_dir():
+                    shutil.rmtree(item)
+            dest = target_dir / sanitize_name(source.name)
+            if not is_path_within_archive(_safe_realpath(dest)):
+                raise HTTPException(status_code=400, detail="Computed destination is outside archive")
+            shutil.move(str(source), str(dest))
+            final_path = dest
+
+    if is_version_submission:
+        created_new_game = target_game is None
+        if target_game is None:
+            game = Fangame(
+                title=sub.title,
+                engine=engine_value,
+                author=sub.author,
+                description=sub.description,
+                release_year=release_year_int,
+                status=FangameStatus.MISSING,
+            )
+            db.add(game)
+            db.flush()
+        else:
+            game = target_game
+            if not game.engine and engine_value:
+                game.engine = engine_value
+
+        v = (
+            existing_missing_version
+            if existing_missing_version is not None
+            else FangameVersion(fangame_id=game.id)
+        )
+        if engine_value is not None or existing_missing_version is None:
+            v.engine = engine_value
+        v.version = version_value
+        v.language = language_value
+        v.is_translation = is_trans
+        if final_path:
+            v.file_path = final_path.relative_to(settings.archive_root_dir).as_posix()
+            v.file_size = final_path.stat().st_size
+        elif existing_missing_version is None:
+            v.file_path = None
+            v.file_size = None
+        if sub.external_url:
+            v.download_url = sub.external_url
+        elif existing_missing_version is None:
+            v.download_url = None
+        if release_year_int is not None or existing_missing_version is None:
+            v.release_year = release_year_int
+        v.status = (
+            VersionStatus.ARCHIVED
+            if final_path or sub.external_url
+            else VersionStatus.MISSING
+        )
+        if final_path and final_path.exists():
+            v.md5, v.sha256 = compute_checksums(final_path)
+        elif existing_missing_version is None:
+            v.md5 = None
+            v.sha256 = None
+        if existing_missing_version is None:
+            db.add(v)
+        db.flush()
+        _recalc_game_status(game)
+        if existing_missing_version is None:
+            change_action = ChangelogAction.ADDED
+            change_verb = "created" if created_new_game else "added"
+        elif v.status == VersionStatus.ARCHIVED:
+            change_action = ChangelogAction.FULFILLED
+            change_verb = "fulfilled"
+        else:
+            change_action = ChangelogAction.UPDATED
+            change_verb = "updated"
+        log_change(
+            db,
+            action=change_action,
+            fangame=game,
+            version=v,
+            summary=(
+                f"Approved submission #{sub.id}: "
+                f"{change_verb} "
+                f"'{game.title}' version '{v.version}' ({v.language})"
+            ),
+            staff=user,
+        )
+    elif sub.kind == "METADATA":
+        assert target_game is not None
+        game = target_game
+        old_title = game.title
+        changes = {}
+        if sub.title and sub.title != game.title:
+            changes["title"] = sub.title
+            game.title = sub.title
+        if sub.author and sub.author != game.author:
+            changes["author"] = sub.author
+            game.author = sub.author
+        if sub.description and sub.description != game.description:
+            changes["description"] = sub.description
+            game.description = sub.description
+        if engine_value and engine_value != game.engine:
+            changes["engine"] = f"{game.engine} → {engine_value}"
+            game.engine = engine_value
+        if old_title != game.title:
+            db.flush()
+            migrated_versions = _migrate_game_files(db, game, old_title)
+            if migrated_versions:
+                changes["file_path"] = (
+                    f"migrated directories for versions: {', '.join(migrated_versions)}"
+                )
+        db.flush()
+        _recalc_game_status(game)
+        if changes:
+            log_change(
+                db,
+                action=ChangelogAction.UPDATED,
+                fangame=game,
+                version=None,
+                summary=f"Approved metadata submission #{sub.id}: {changes}",
+                staff=user,
+            )
+
+    sub.status = SubmissionStatus.APPROVED
+    db.commit()
+    refresh_archive_metrics(db)
+    return RedirectResponse(url="/admin/submissions", status_code=status.HTTP_303_SEE_OTHER)
+
+
+# -------------------------------
+# Torrent regen
+# -------------------------------
+@router.post("/regenerate-torrent", response_class=HTMLResponse)
+def regenerate_torrent(
+    user: User = Depends(PermissionChecker(PERM_REGENERATE_TORRENT)),
+) -> HTMLResponse:
+    regenerate_master_torrent()
+    return HTMLResponse(
+        '<p class="torrent-status-message" role="status">Torrent regenerated.</p>'
+    )
+
+
+@router.get("/regenerate-torrent/status")
+def regenerate_torrent_status(
+    user: User = Depends(PermissionChecker(PERM_REGENERATE_TORRENT)),
+):
+    from app.services.torrent import get_master_torrent_info
+
+    return get_master_torrent_info()

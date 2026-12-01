@@ -1,0 +1,46 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">{{ title }}</h1>
+
+  <div class="card" style="max-width:560px;">
+    <form method="post" action="{% if game %}/admin/games/{{ game.id }}{% else %}/admin/games{% endif %}" class="form-stacked">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+
+      <label for="title">Title</label>
+      <input id="title" name="title" required value="{{ game.title if game else '' }}">
+
+      <label for="engine">Default Game Engine</label>
+      <input id="engine" name="engine" list="engine-options" maxlength="120" value="{{ game.engine if game else '' }}">
+      <datalist id="engine-options">
+        {% for engine_name in engines %}<option value="{{ engine_name }}">{% endfor %}
+      </datalist>
+      <p class="field-hint">Choose an existing engine or enter a new name to add it to the available list. Individual versions can use a different engine.</p>
+
+      <label for="alt_titles">Alternative Titles (comma-separated)</label>
+      <input id="alt_titles" name="alt_titles" value="{{ game.alt_titles if game else '' }}">
+      <p class="field-hint">Japanese title, romaji, or any other known names. Separate with commas.</p>
+
+      <label for="author">Author / Creator</label>
+      <input id="author" name="author" value="{{ game.author if game else '' }}">
+
+      <label for="description">Description</label>
+      <textarea id="description" name="description" rows="4">{{ game.description if game else '' }}</textarea>
+
+      <label for="release_year">Release Year</label>
+      <input id="release_year" name="release_year" type="number" min="1990" max="2100" value="{{ game.release_year if game else '' }}">
+
+      <label for="status">Status</label>
+      <select id="status" name="status_value">
+        <option value="ARCHIVED" {% if game and game.status.value == 'ARCHIVED' %}selected{% endif %}>Archived</option>
+        <option value="MISSING" {% if game and game.status.value == 'MISSING' %}selected{% endif %}>Missing</option>
+        <option value="MIXED" {% if game and game.status.value == 'MIXED' %}selected{% endif %}>Mixed</option>
+      </select>
+
+      <div class="actions" style="margin-top:1.25rem;">
+        <button type="submit" class="button">Save</button>
+        <a class="button secondary" href="/admin/games">Cancel</a>
+      </div>
+    </form>
+  </div>
+{% endblock %}
