@@ -21,9 +21,18 @@ def test_index():
         response = client.get("/")
         assert response.status_code == 200
         assert "Yume Nikki Fangames Archive" in response.text
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["cloudflare-cdn-cache-control"] == "no-store"
         assert response.text.index("localStorage.getItem('theme')") < response.text.index(
             'href="/static/css/style.css"'
         )
+
+
+def test_static_assets_are_not_marked_no_store():
+    with TestClient(app) as client:
+        response = client.get("/static/css/style.css")
+        assert response.status_code == 200
+        assert response.headers.get("cache-control") != "no-store"
 
 
 def test_login_form():

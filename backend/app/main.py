@@ -149,6 +149,9 @@ async def csrf_cookie_middleware(request: Request, call_next):
         db.close()
 
     response = await call_next(request)
+    if request.url.path != "/static" and not request.url.path.startswith("/static/"):
+        response.headers["Cache-Control"] = "no-store"
+        response.headers["Cloudflare-CDN-Cache-Control"] = "no-store"
     if not request.cookies.get("csrf_token"):
         response.set_cookie(
             "csrf_token",

@@ -89,6 +89,7 @@ The seeded admin account has all permissions.
 - State-changing forms require a CSRF token (cookie-based).
 - Passwords are hashed with bcrypt.
 - Session cookies are `HttpOnly` and `SameSite=Lax` (secure in non-debug mode).
+- Dynamic responses use `Cache-Control: no-store` and `Cloudflare-CDN-Cache-Control: no-store` so CDNs and browsers fetch fresh content; static assets remain cacheable.
 
 ## License
 
