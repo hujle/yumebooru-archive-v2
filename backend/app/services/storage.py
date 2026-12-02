@@ -3,6 +3,7 @@ from __future__ import annotations
 import re
 import shutil
 from pathlib import Path
+from typing import BinaryIO
 
 from fastapi import UploadFile
 
@@ -60,9 +61,9 @@ def _version_directory(version: "FangameVersion") -> Path | None:
     return target
 
 
-def _pick_filename(upload: UploadFile, version: "FangameVersion") -> str:
+def _pick_filename(filename: str | None, version: "FangameVersion") -> str:
     """Choose a stable filename for an uploaded file inside a canonical version dir."""
-    original = (upload.filename or "upload.bin").strip()
+    original = (filename or "upload.bin").strip()
     # Sanitize but keep the extension if present.
     safe = sanitize_name(Path(original).stem)
     suffix = Path(original).suffix.lower() or ".bin"
@@ -88,8 +89,31 @@ def save_upload(
     version: "FangameVersion",
     replace_existing: bool = True,
 ) -> Path:
+    return _save_upload_stream(
+        upload.file, upload.filename, game, version, replace_existing
+    )
+
+
+def save_upload_path(
+    source_path: Path,
+    filename: str,
+    game: "Fangame",
+    version: "FangameVersion",
+    replace_existing: bool = True,
+) -> Path:
+    with source_path.open("rb") as source:
+        return _save_upload_stream(source, filename, game, version, replace_existing)
+
+
+def _save_upload_stream(
+    source: BinaryIO,
+    filename: str | None,
+    game: "Fangame",
+    version: "FangameVersion",
+    replace_existing: bool,
+) -> Path:
     """
-    Stream an UploadFile into the canonical archive directory for the version.
+    Stream a file into the canonical archive directory for the version.
     Computes and sets file_size, md5, sha256 on the version row.
     """
     import hashlib
@@ -99,8 +123,8 @@ def save_upload(
     if replace_existing:
         _clear_directory_contents(directory)
 
-    filename = _pick_filename(upload, version)
-    dest = directory / filename
+    safe_filename = _pick_filename(filename, version)
+    dest = directory / safe_filename
 
     size = 0
     md5 = hashlib.md5()
@@ -108,7 +132,7 @@ def save_upload(
 
     with dest.open("wb") as out:
         while True:
-            chunk = upload.file.read(1024 * 1024)
+            chunk = source.read(1024 * 1024)
             if not chunk:
                 break
             size += len(chunk)

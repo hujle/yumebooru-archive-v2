@@ -40,6 +40,134 @@ document.addEventListener('click', (e) => {
   });
 })();
 
+const CHUNK_UPLOAD_SIZE = 8 * 1024 * 1024;
+
+async function uploadFileInChunks(file, csrfToken, onSessionCreated, onProgress) {
+  const startResponse = await fetch('/api/uploads', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-CSRF-Token': csrfToken
+    },
+    body: JSON.stringify({ filename: file.name, size: file.size })
+  });
+  if (!startResponse.ok) {
+    throw new Error(await getUploadError(startResponse));
+  }
+
+  const session = await startResponse.json();
+  onSessionCreated(session);
+  let uploadedBytes = 0;
+  for (let index = 0; index < session.chunk_count; index += 1) {
+    const start = index * session.chunk_size;
+    const chunk = file.slice(start, Math.min(start + session.chunk_size, file.size));
+    let lastError;
+
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      try {
+        await sendUploadChunk(session, index, chunk, csrfToken, loaded => {
+          onProgress(uploadedBytes + loaded, file.size, index + 1, session.chunk_count);
+        });
+        lastError = null;
+        break;
+      } catch (error) {
+        lastError = error;
+      }
+    }
+
+    if (lastError) throw lastError;
+    uploadedBytes += chunk.size;
+    onProgress(uploadedBytes, file.size, index + 1, session.chunk_count);
+  }
+
+  const completeResponse = await fetch(`/api/uploads/${session.upload_id}/complete`, {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: {
+      'X-CSRF-Token': csrfToken,
+      'X-Upload-Token': session.token
+    }
+  });
+  if (!completeResponse.ok) {
+    throw new Error(await getUploadError(completeResponse));
+  }
+  return session;
+}
+
+function sendUploadChunk(session, index, chunk, csrfToken, onProgress) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open('PUT', `/api/uploads/${session.upload_id}/chunks/${index}`);
+    xhr.setRequestHeader('Content-Type', 'application/octet-stream');
+    xhr.setRequestHeader('X-CSRF-Token', csrfToken);
+    xhr.setRequestHeader('X-Upload-Token', session.token);
+    xhr.upload.addEventListener('progress', event => {
+      onProgress(event.loaded);
+    });
+    xhr.addEventListener('load', () => {
+      if (xhr.status === 204) {
+        resolve();
+      } else {
+        reject(new Error(getXhrUploadError(xhr)));
+      }
+    });
+    xhr.addEventListener('error', () => reject(new Error('Connection interrupted.')));
+    xhr.addEventListener('abort', () => reject(new Error('Upload canceled.')));
+    xhr.send(chunk);
+  });
+}
+
+async function getUploadError(response) {
+  try {
+    const body = await response.json();
+    if (typeof body.detail === 'string') return body.detail;
+  } catch {
+    // Report the status when the server does not return JSON.
+  }
+  return `Upload failed (HTTP ${response.status}).`;
+}
+
+function getXhrUploadError(xhr) {
+  try {
+    const body = JSON.parse(xhr.responseText);
+    if (typeof body.detail === 'string') return body.detail;
+  } catch {
+    // Report the status when the server does not return JSON.
+  }
+  return xhr.status ? `Upload failed (HTTP ${xhr.status}).` : 'Connection interrupted.';
+}
+
+function submitUploadForm(form, formData, progressBar, progressStatus) {
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open((form.method || 'POST').toUpperCase(), form.action || window.location.href);
+    xhr.upload.addEventListener('progress', event => {
+      if (event.lengthComputable && event.total) {
+        const percent = Math.min(100, Math.floor(event.loaded / event.total * 100));
+        progressBar.value = percent;
+      }
+      progressStatus.textContent = 'Saving submission…';
+    });
+    xhr.addEventListener('load', () => {
+      if (xhr.status >= 200 && xhr.status < 300 &&
+          (xhr.getResponseHeader('content-type') || '').includes('text/html')) {
+        const responseUrl = new URL(xhr.responseURL, window.location.href);
+        window.history.replaceState(window.history.state, '', responseUrl.href);
+        document.open();
+        document.write(xhr.responseText);
+        document.close();
+        resolve();
+      } else {
+        reject(new Error(getXhrUploadError(xhr)));
+      }
+    });
+    xhr.addEventListener('error', () => reject(new Error('Check your connection and try again.')));
+    xhr.addEventListener('abort', () => reject(new Error('Upload canceled.')));
+    xhr.send(formData);
+  });
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   document.querySelectorAll('form[enctype="multipart/form-data"]').forEach(form => {
     const fileInput = form.querySelector('input[type="file"]');
@@ -61,6 +189,61 @@ document.addEventListener('DOMContentLoaded', () => {
       progressStatus.textContent = 'Uploading file…';
       const submitButtons = [...form.querySelectorAll('button[type="submit"], input[type="submit"]')];
       submitButtons.forEach(button => { button.disabled = true; });
+
+      const selectedFile = fileInput.files[0];
+      if (selectedFile.size > CHUNK_UPLOAD_SIZE) {
+        const formData = new FormData(form);
+        formData.delete(fileInput.name);
+        const csrfToken = String(formData.get('csrf_token') || '');
+        let session = null;
+
+        (async () => {
+          try {
+            session = await uploadFileInChunks(
+              selectedFile,
+              csrfToken,
+              uploadSession => { session = uploadSession; },
+              (loaded, total, currentChunk, chunkCount) => {
+                const percent = Math.min(100, Math.floor(loaded / total * 100));
+                progressBar.value = percent;
+                progressStatus.textContent =
+                  `Uploading file… ${percent}% (chunk ${currentChunk}/${chunkCount})`;
+              }
+            );
+            formData.set('chunked_upload_id', session.upload_id);
+            formData.set('chunked_upload_token', session.token);
+            progressBar.value = 100;
+            progressStatus.textContent = 'Upload complete. Saving submission…';
+            await submitUploadForm(form, formData, progressBar, progressStatus);
+          } catch (error) {
+            if (session) {
+              try {
+                const cleanupResponse = await fetch(`/api/uploads/${session.upload_id}`, {
+                  method: 'DELETE',
+                  credentials: 'same-origin',
+                  headers: {
+                    'X-CSRF-Token': csrfToken,
+                    'X-Upload-Token': session.token
+                  }
+                });
+                if (!cleanupResponse.ok && cleanupResponse.status !== 404) {
+                  console.error('Could not clean up failed upload session', cleanupResponse.status);
+                }
+              } catch (cleanupError) {
+                console.error('Could not clean up failed upload session', cleanupError);
+              }
+            }
+            progressBar.hidden = true;
+            progressContainer.hidden = false;
+            progressStatus.textContent = error.message || 'Upload failed. Try again.';
+            progressStatus.setAttribute('role', 'alert');
+            form.removeAttribute('aria-busy');
+            delete form.dataset.uploading;
+            submitButtons.forEach(button => { button.disabled = false; });
+          }
+        })();
+        return;
+      }
 
       const xhr = new XMLHttpRequest();
       xhr.open((form.method || 'POST').toUpperCase(), form.action || window.location.href);

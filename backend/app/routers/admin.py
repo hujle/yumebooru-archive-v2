@@ -43,6 +43,11 @@ from app.schemas import (
     UserUpdate,
 )
 from app.services.changelog import build_summary, log_change
+from app.services.chunked_uploads import (
+    ChunkedUpload,
+    discard_upload,
+    get_completed_upload,
+)
 from app.services.filesystem import _safe_realpath, compute_checksums, is_path_within_archive
 from app.services.game_engines import add_game_engine, list_game_engines
 from app.services.metrics import refresh_archive_metrics
@@ -53,6 +58,7 @@ from app.services.storage import (
     remove_version_files,
     sanitize_name,
     save_upload,
+    save_upload_path,
 )
 from app.services.torrent import regenerate_master_torrent
 
@@ -156,17 +162,44 @@ def _archive_directory_is_shared(
     )
 
 
+def _resolve_chunked_upload(
+    file: UploadFile | None,
+    upload_id: str | None,
+    token: str | None,
+) -> ChunkedUpload | None:
+    chunked_upload = get_completed_upload(upload_id, token)
+    if chunked_upload and file and file.filename:
+        raise HTTPException(
+            status_code=400, detail="Provide either a file or a chunked upload, not both"
+        )
+    return chunked_upload
+
+
 def _apply_upload_to_version(
     db: Session,
     game: Fangame,
     v: FangameVersion,
     file: UploadFile | None,
     changes: dict[str, str],
+    chunked_upload: ChunkedUpload | None = None,
 ) -> None:
-    if not file or not file.filename:
+    if file and file.filename and chunked_upload:
+        raise HTTPException(
+            status_code=400, detail="Provide either a file or a chunked upload, not both"
+        )
+    if not (file and file.filename) and not chunked_upload:
         return
     try:
-        save_upload(file, game, v, replace_existing=True)
+        if chunked_upload:
+            save_upload_path(
+                chunked_upload.path,
+                chunked_upload.filename,
+                game,
+                v,
+                replace_existing=True,
+            )
+        elif file and file.filename:
+            save_upload(file, game, v, replace_existing=True)
     except (ValueError, UploadTooLargeError) as exc:
         db.rollback()
         raise HTTPException(status_code=413, detail=str(exc))
@@ -645,7 +678,12 @@ async def version_create(
     release_year: str | None = Form(None),
     status_value: str = Form("MISSING"),
     file: UploadFile | None = File(None),
+    chunked_upload_id: str | None = Form(None),
+    chunked_upload_token: str | None = Form(None),
 ):
+    chunked_upload = _resolve_chunked_upload(
+        file, chunked_upload_id, chunked_upload_token
+    )
     release_year_int = int(release_year) if release_year and release_year.isdigit() else None
     game = _get_game_or_404(db, game_id)
     engine_name = add_game_engine(db, engine)
@@ -665,12 +703,14 @@ async def version_create(
     db.flush()
 
     changes: dict[str, str] = {}
-    _apply_upload_to_version(db, game, v, file, changes)
+    _apply_upload_to_version(db, game, v, file, changes, chunked_upload)
     if not changes.get("file") and download_url:
         v.status = VersionStatus.MISSING if status_value == "MISSING" else VersionStatus.ARCHIVED
 
     _recalc_game_status(game)
     db.commit()
+    if chunked_upload:
+        discard_upload(chunked_upload.upload_id)
     log_change(
         db,
         action=ChangelogAction.ADDED,
@@ -726,7 +766,12 @@ async def version_update(
     release_year: str | None = Form(None),
     status_value: str = Form("MISSING"),
     file: UploadFile | None = File(None),
+    chunked_upload_id: str | None = Form(None),
+    chunked_upload_token: str | None = Form(None),
 ):
+    chunked_upload = _resolve_chunked_upload(
+        file, chunked_upload_id, chunked_upload_token
+    )
     release_year_int = int(release_year) if release_year and release_year.isdigit() else None
     game = _get_game_or_404(db, game_id)
     v = _get_version_for_game_or_404(db, game_id, version_id)
@@ -759,7 +804,7 @@ async def version_update(
             changes["file_path"] = f"migrated → {v.file_path}"
 
     # Handle file upload / replacement
-    _apply_upload_to_version(db, game, v, file, changes)
+    _apply_upload_to_version(db, game, v, file, changes, chunked_upload)
     if not changes.get("file"):
         # Refresh existing metadata in case a migration happened or file was missing.
         refresh_file_metadata(v)
@@ -770,6 +815,8 @@ async def version_update(
     db.flush()
     _recalc_game_status(game)
     db.commit()
+    if chunked_upload:
+        discard_upload(chunked_upload.upload_id)
     if changes:
         action = ChangelogAction.UPDATED
         if old_status == VersionStatus.MISSING and v.status == VersionStatus.ARCHIVED:

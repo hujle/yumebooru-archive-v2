@@ -19,7 +19,7 @@ from app.models import (
     engine,
     get_db,
 )
-from app.routers import admin, auth, public
+from app.routers import admin, auth, public, uploads
 from app.services.torrent import regenerate_master_torrent
 from app.dependencies import get_db_session
 
@@ -198,3 +198,4 @@ app.include_router(auth.public_auth_router)
 app.include_router(auth.router)
 app.include_router(admin.router)
 app.include_router(public.router)
+app.include_router(uploads.router)

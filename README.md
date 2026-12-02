@@ -20,6 +20,7 @@ A complete, self-hosted web archive for preserving Yume Nikki fangames, translat
 - Safe directory browser with HTTP range-supported downloads and checksums
 - Public contribution submission pipeline with anonymous credit handling
 - Admin review queue for approving/rejecting submissions
+- Chunked uploads for large archive files through CDN request-size limits
 
 ## Quick Start
 
@@ -90,6 +91,7 @@ The seeded admin account has all permissions.
 - Passwords are hashed with bcrypt.
 - Session cookies are `HttpOnly` and `SameSite=Lax` (secure in non-debug mode).
 - Dynamic responses use `Cache-Control: no-store` and `Cloudflare-CDN-Cache-Control: no-store` so CDNs and browsers fetch fresh content; static assets remain cacheable.
+- Files larger than 8 MiB are uploaded in 8 MiB chunks; incomplete sessions expire after 24 hours and are cleaned up when another upload starts. `MAX_UPLOAD_SIZE_BYTES` limits the assembled file size.
 
 ## License
 

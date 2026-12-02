@@ -16,6 +16,39 @@ def _get_csrf(client):
     return r.cookies.get("csrf_token")
 
 
+def _stage_chunked_upload(client, csrf, content, filename="archive.zip"):
+    start = client.post(
+        "/api/uploads",
+        json={"filename": filename, "size": len(content)},
+        headers={"X-CSRF-Token": csrf},
+    )
+    assert start.status_code == 200
+    session = start.json()
+
+    for index in range(session["chunk_count"]):
+        begin = index * session["chunk_size"]
+        end = min(begin + session["chunk_size"], len(content))
+        uploaded = client.put(
+            f"/api/uploads/{session['upload_id']}/chunks/{index}",
+            content=content[begin:end],
+            headers={
+                "X-CSRF-Token": csrf,
+                "X-Upload-Token": session["token"],
+            },
+        )
+        assert uploaded.status_code == 204
+
+    complete = client.post(
+        f"/api/uploads/{session['upload_id']}/complete",
+        headers={
+            "X-CSRF-Token": csrf,
+            "X-Upload-Token": session["token"],
+        },
+    )
+    assert complete.status_code == 204
+    return session
+
+
 def test_index():
     with TestClient(app) as client:
         response = client.get("/")
@@ -96,6 +129,151 @@ def test_admin_login_and_game_crud():
         r = client.get("/spreadsheet")
         assert r.status_code == 200
         assert "Dream Diary" in r.text
+
+
+def test_chunked_upload_admin_version_and_public_submission(monkeypatch, tmp_path):
+    from uuid import uuid4
+
+    import app.routers.uploads as upload_router
+    import app.services.chunked_uploads as chunked_uploads
+    from app.config import settings
+    from app.models import Fangame, FangameVersion, SessionLocal, Submission
+
+    monkeypatch.setattr(chunked_uploads, "CHUNK_SIZE_BYTES", 4)
+    monkeypatch.setattr(upload_router, "CHUNK_SIZE_BYTES", 4)
+    monkeypatch.setattr(settings, "uploads_tmp_dir", tmp_path / "uploads")
+    monkeypatch.setattr(settings, "archive_root_dir", tmp_path / "archive")
+
+    game_title = f"Chunked game {uuid4().hex}"
+    submission_title = f"Chunked submission {uuid4().hex}"
+    admin_file = b"admin chunked zip payload"
+    direct_file = b"legacy single-request upload"
+    submission_file = b"public chunked zip payload"
+
+    with TestClient(app) as client:
+        csrf = _get_csrf(client)
+        login = client.post(
+            "/login",
+            data={
+                "username": "admin",
+                "password": "test-admin-password",
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert login.status_code == 303
+
+        create_game = client.post(
+            "/admin/games",
+            data={
+                "title": game_title,
+                "author": "TestAuthor",
+                "status_value": "MISSING",
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert create_game.status_code == 303
+        game_id = int(create_game.headers["location"].split("/")[3])
+
+        admin_upload = _stage_chunked_upload(client, csrf, admin_file)
+        create_version = client.post(
+            f"/admin/games/{game_id}/versions",
+            data={
+                "version": "1.0",
+                "status_value": "MISSING",
+                "chunked_upload_id": admin_upload["upload_id"],
+                "chunked_upload_token": admin_upload["token"],
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert create_version.status_code == 303
+
+        direct_version = client.post(
+            f"/admin/games/{game_id}/versions",
+            data={
+                "version": "2.0",
+                "status_value": "MISSING",
+                "csrf_token": csrf,
+            },
+            files={"file": ("direct.zip", direct_file, "application/zip")},
+            follow_redirects=False,
+        )
+        assert direct_version.status_code == 303
+
+        submission_upload = _stage_chunked_upload(client, csrf, submission_file)
+        submission_response = client.post(
+            "/submit",
+            data={
+                "kind": "NEW_GAME",
+                "title": submission_title,
+                "chunked_upload_id": submission_upload["upload_id"],
+                "chunked_upload_token": submission_upload["token"],
+                "csrf_token": csrf,
+            },
+        )
+        assert submission_response.status_code == 200
+        assert "awaiting review" in submission_response.text
+
+    with SessionLocal() as db:
+        game = db.get(Fangame, game_id)
+        assert game is not None
+        version = (
+            db.query(FangameVersion)
+            .filter_by(fangame_id=game_id, version="1.0")
+            .one()
+        )
+        assert (settings.archive_root_dir / version.file_path).read_bytes() == admin_file
+        direct_version = (
+            db.query(FangameVersion)
+            .filter_by(fangame_id=game_id, version="2.0")
+            .one()
+        )
+        assert (settings.archive_root_dir / direct_version.file_path).read_bytes() == direct_file
+
+        submission = db.query(Submission).filter_by(title=submission_title).one()
+        assert submission.file_path is not None
+        assert Path(submission.file_path).read_bytes() == submission_file
+
+
+def test_chunked_upload_cannot_be_completed_with_missing_chunks(monkeypatch, tmp_path):
+    import app.routers.uploads as upload_router
+    import app.services.chunked_uploads as chunked_uploads
+    from app.config import settings
+
+    monkeypatch.setattr(chunked_uploads, "CHUNK_SIZE_BYTES", 4)
+    monkeypatch.setattr(upload_router, "CHUNK_SIZE_BYTES", 4)
+    monkeypatch.setattr(settings, "uploads_tmp_dir", tmp_path / "uploads")
+
+    with TestClient(app) as client:
+        csrf = _get_csrf(client)
+        start = client.post(
+            "/api/uploads",
+            json={"filename": "archive.zip", "size": 8},
+            headers={"X-CSRF-Token": csrf},
+        )
+        assert start.status_code == 200
+        session = start.json()
+
+        first_chunk = client.put(
+            f"/api/uploads/{session['upload_id']}/chunks/0",
+            content=b"part",
+            headers={
+                "X-CSRF-Token": csrf,
+                "X-Upload-Token": session["token"],
+            },
+        )
+        assert first_chunk.status_code == 204
+
+        complete = client.post(
+            f"/api/uploads/{session['upload_id']}/complete",
+            headers={
+                "X-CSRF-Token": csrf,
+                "X-Upload-Token": session["token"],
+            },
+        )
+        assert complete.status_code == 409
 
 
 def test_engine_catalog_and_submission_engine_rules():

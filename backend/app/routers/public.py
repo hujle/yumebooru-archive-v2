@@ -3,6 +3,7 @@ from __future__ import annotations
 import csv
 import io
 import os
+import shutil
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -29,6 +30,10 @@ from app.models import (
 )
 from app.schemas import SubmissionCreate
 from app.services.changelog import build_summary, log_change
+from app.services.chunked_uploads import (
+    discard_upload,
+    get_completed_upload,
+)
 from app.services.email import send_email
 from app.services.filesystem import (
     _safe_realpath,
@@ -517,14 +522,27 @@ async def submit(
     contributor_contact: str | None = Form(None),
     anonymous: bool = Form(False),
     file: UploadFile | None = File(None),
+    chunked_upload_id: str | None = Form(None),
+    chunked_upload_token: str | None = Form(None),
 ):
     from app.main import templates
 
     from app.services.storage import sanitize_name
 
+    chunked_upload = get_completed_upload(chunked_upload_id, chunked_upload_token)
+    if chunked_upload and file and file.filename:
+        raise HTTPException(
+            status_code=400, detail="Provide either a file or a chunked upload, not both"
+        )
+
     settings.uploads_tmp_dir.mkdir(parents=True, exist_ok=True)
     saved_path: str | None = None
-    if file and file.filename:
+    if chunked_upload:
+        safe_name = sanitize_name(chunked_upload.filename)
+        dest = settings.uploads_tmp_dir / f"{now_utc().timestamp()}_{safe_name}"
+        shutil.move(str(chunked_upload.path), str(dest))
+        saved_path = str(dest)
+    elif file and file.filename:
         size = 0
         safe_name = sanitize_name(file.filename)
         dest = settings.uploads_tmp_dir / f"{now_utc().timestamp()}_{safe_name}"
@@ -562,6 +580,8 @@ async def submit(
     )
     db.add(sub)
     db.commit()
+    if chunked_upload:
+        discard_upload(chunked_upload.upload_id)
 
     # Notify admin(s) if SMTP configured
     admin_emails = [u.email for u in db.execute(select(User)).unique().scalars().all() if u.is_superadmin]
