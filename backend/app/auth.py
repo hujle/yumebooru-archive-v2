@@ -111,7 +111,10 @@ def get_user_by_reset_token(db: Session, token: str) -> User | None:
     user = db.execute(stmt).scalar_one_or_none()
     if not user or not user.reset_token_expires_at:
         return None
-    if datetime.now(timezone.utc) > user.reset_token_expires_at:
+    expires_at = user.reset_token_expires_at
+    if expires_at.tzinfo is None:
+        expires_at = expires_at.replace(tzinfo=timezone.utc)
+    if datetime.now(timezone.utc) > expires_at:
         return None
     return user
 

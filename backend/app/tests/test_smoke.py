@@ -74,6 +74,60 @@ def test_login_form():
         assert response.status_code == 200
 
 
+def test_password_reset_link_accepts_database_datetime():
+    from datetime import datetime, timedelta, timezone
+    from uuid import uuid4
+
+    from app.auth import create_password_reset_token_for_user, hash_password
+    from app.models import SessionLocal, User
+
+    with TestClient(app) as client:
+        csrf = _get_csrf(client)
+        with SessionLocal() as db:
+            suffix = uuid4().hex
+            user = User(
+                username=f"reset-{suffix}",
+                email=f"reset-{suffix}@example.com",
+                password_hash=hash_password("old-password"),
+                is_active=True,
+                permissions=0,
+            )
+            db.add(user)
+            db.flush()
+            token = create_password_reset_token_for_user(user)
+            db.commit()
+
+        response = client.get("/reset-password", params={"token": token})
+
+        assert response.status_code == 200
+        assert "Reset Password" in response.text
+
+        reset_response = client.post(
+            "/reset-password",
+            data={
+                "token": token,
+                "password": "new-password",
+                "password_confirm": "new-password",
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert reset_response.status_code == 303
+        assert reset_response.headers["location"] == "/login"
+
+        with SessionLocal() as db:
+            user = db.query(User).filter_by(email=f"reset-{suffix}@example.com").one()
+            expired_token = create_password_reset_token_for_user(user)
+            user.reset_token_expires_at = datetime.now(timezone.utc) - timedelta(seconds=1)
+            db.commit()
+
+        expired_response = client.get(
+            "/reset-password", params={"token": expired_token}
+        )
+        assert expired_response.status_code == 200
+        assert "Invalid or expired reset token" in expired_response.text
+
+
 def test_submission_form_has_upload_progress():
     with TestClient(app) as client:
         response = client.get("/submit")
