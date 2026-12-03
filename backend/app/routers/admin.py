@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import asyncio
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import HTMLResponse, RedirectResponse
@@ -13,9 +15,11 @@ from app.config import settings
 from app.dependencies import PermissionChecker, csrf_guard, get_db_session
 from app.models import (
     ChangelogAction,
+    ChangelogEntry,
     Fangame,
     FangameStatus,
     FangameVersion,
+    OnlinePlayBuild,
     Submission,
     SubmissionStatus,
     User,
@@ -51,6 +55,12 @@ from app.services.chunked_uploads import (
 from app.services.filesystem import _safe_realpath, compute_checksums, is_path_within_archive
 from app.services.game_engines import add_game_engine, list_game_engines
 from app.services.metrics import refresh_archive_metrics
+from app.services.online_play_service import (
+    OnlinePlayError,
+    deploy_online_game,
+    remove_online_game,
+    sanitize_online_game_name,
+)
 from app.services.storage import (
     build_canonical_directory,
     move_to_canonical,
@@ -65,6 +75,149 @@ from app.services.torrent import regenerate_master_torrent
 
 class UploadTooLargeError(Exception):
     pass
+
+
+async def _activate_online_play(
+    db: Session,
+    game: Fangame,
+    version: FangameVersion,
+    staff: User,
+    archive_change: ChangelogEntry | None = None,
+) -> None:
+    if not version.file_path:
+        raise OnlinePlayError("Upload an archive before selecting online play.")
+    archive_path = _safe_realpath(settings.archive_root_dir / version.file_path)
+    if not is_path_within_archive(archive_path) or not archive_path.is_file():
+        raise OnlinePlayError("The version archive could not be found in storage.")
+
+    folder_name = sanitize_online_game_name(game.title)
+    collision = db.execute(
+        select(OnlinePlayBuild).where(OnlinePlayBuild.folder_name == folder_name)
+    ).scalar_one_or_none()
+    if collision and collision.fangame_id not in (None, game.id):
+        raise OnlinePlayError(
+            "Another game already uses the same sanitized online-play folder name."
+        )
+
+    previous_builds = db.execute(
+        select(OnlinePlayBuild).where(OnlinePlayBuild.fangame_id == game.id)
+    ).scalars().all()
+    previous_entry = collision is not None or any(previous_builds)
+    await asyncio.to_thread(
+        deploy_online_game,
+        archive_path,
+        game.title,
+        settings.online_play_root_dir,
+    )
+
+    build = collision or (previous_builds[0] if previous_builds else None)
+    for previous_build in previous_builds:
+        if previous_build is not build:
+            await asyncio.to_thread(remove_online_game, previous_build.folder_name)
+            db.delete(previous_build)
+    if build is collision and previous_builds:
+        db.flush()
+    for other_version in db.execute(
+        select(FangameVersion).where(
+            FangameVersion.fangame_id == game.id,
+            FangameVersion.id != version.id,
+            FangameVersion.use_for_online_play.is_(True),
+        )
+    ).scalars():
+        other_version.use_for_online_play = False
+
+    if build is None:
+        build = OnlinePlayBuild(folder_name=folder_name)
+    build.folder_name = folder_name
+    build.fangame_id = game.id
+    build.version_id = version.id
+    build.version_label = version.version
+    build.language = version.language
+    version.use_for_online_play = True
+    db.add(build)
+    if archive_change:
+        online_summary = (
+            "Also updated online-play build."
+            if previous_entry
+            else "Also made available for online play."
+        )
+        archive_change.summary = " ".join(
+            part for part in (archive_change.summary.strip(), online_summary) if part
+        )
+    db.commit()
+    if archive_change is None:
+        log_change(
+            db,
+            action=ChangelogAction.UPDATED if previous_entry else ChangelogAction.ADDED,
+            fangame=game,
+            version=version,
+            summary=(
+                "Online-play version updated."
+                if previous_entry
+                else "Made available for online play."
+            ),
+            staff=staff,
+        )
+
+
+async def _deactivate_online_play(
+    db: Session,
+    game: Fangame,
+    version: FangameVersion,
+    staff: User,
+) -> None:
+    build = db.execute(
+        select(OnlinePlayBuild).where(OnlinePlayBuild.version_id == version.id)
+    ).scalar_one_or_none()
+    if build:
+        await asyncio.to_thread(remove_online_game, build.folder_name)
+        db.delete(build)
+    version.use_for_online_play = False
+    db.commit()
+    log_change(
+        db,
+        action=ChangelogAction.REMOVED,
+        fangame=game,
+        version=version,
+        summary="Removed from online play.",
+        staff=staff,
+    )
+
+
+def _online_play_error_redirect(
+    game_id: int, version_id: int, error: Exception, requested: bool
+) -> RedirectResponse:
+    url = (
+        f"/admin/games/{game_id}/versions/{version_id}/edit"
+        f"?online_play_error={quote(str(error), safe='')}"
+        f"&online_play_requested={'1' if requested else '0'}"
+    )
+    return RedirectResponse(url=url, status_code=status.HTTP_303_SEE_OTHER)
+
+
+def _online_play_create_error_redirect(
+    game_id: int, error: Exception
+) -> RedirectResponse:
+    return RedirectResponse(
+        url=(
+            f"/admin/games/{game_id}/versions"
+            f"?online_play_error={quote(str(error), safe='')}"
+        ),
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+def _submission_online_play_error_redirect(
+    submission_id: int, error: Exception
+) -> RedirectResponse:
+    return RedirectResponse(
+        url=(
+            f"/admin/submissions/{submission_id}/review"
+            f"?online_play_error={quote(str(error), safe='')}"
+        ),
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
 
 router = APIRouter(prefix="/admin", tags=["admin"])
 
@@ -463,6 +616,8 @@ def game_new_form(
             "game": None,
             "engines": list_game_engines(db),
             "csrf_token": request.cookies.get("csrf_token", ""),
+            "online_play_error": request.query_params.get("online_play_error"),
+            "online_play_requested": request.query_params.get("online_play_requested") == "1",
         },
     )
 
@@ -601,13 +756,21 @@ def game_delete(
             db, version, excluding_version_ids=game_version_ids
         ):
             remove_version_files(version)
+    online_builds = db.execute(
+        select(OnlinePlayBuild).where(OnlinePlayBuild.fangame_id == game.id)
+    ).scalars().all()
+    for build in online_builds:
+        remove_online_game(build.folder_name)
+        db.delete(build)
     log_change(
         db,
         action=ChangelogAction.REMOVED,
         fangame=game,
         version=None,
-        summary=build_summary(
-            ChangelogAction.REMOVED, game, None
+        summary=(
+            "Also removed from online play."
+            if online_builds
+            else build_summary(ChangelogAction.REMOVED, game, None)
         ),
         staff=user,
     )
@@ -636,6 +799,7 @@ def versions_list(
             "game": game,
             "versions": game.versions,
             "csrf_token": request.cookies.get("csrf_token", ""),
+            "online_play_error": request.query_params.get("online_play_error"),
         },
     )
 
@@ -674,6 +838,7 @@ async def version_create(
     engine: str | None = Form(None, max_length=120),
     language: str = Form(""),
     is_translation: bool = Form(False),
+    use_for_online_play: bool = Form(False),
     download_url: str | None = Form(None),
     release_year: str | None = Form(None),
     status_value: str = Form("MISSING"),
@@ -711,7 +876,7 @@ async def version_create(
     db.commit()
     if chunked_upload:
         discard_upload(chunked_upload.upload_id)
-    log_change(
+    archive_change = log_change(
         db,
         action=ChangelogAction.ADDED,
         fangame=game,
@@ -720,6 +885,11 @@ async def version_create(
         staff=user,
     )
     refresh_archive_metrics(db)
+    if use_for_online_play:
+        try:
+            await _activate_online_play(db, game, v, user, archive_change)
+        except (OnlinePlayError, OSError) as exc:
+            return _online_play_create_error_redirect(game.id, exc)
     return RedirectResponse(
         url=f"/admin/games/{game_id}/versions", status_code=status.HTTP_303_SEE_OTHER
     )
@@ -747,6 +917,8 @@ def version_edit_form(
             "version": version,
             "engines": list_game_engines(db),
             "csrf_token": request.cookies.get("csrf_token", ""),
+            "online_play_error": request.query_params.get("online_play_error"),
+            "online_play_requested": request.query_params.get("online_play_requested") == "1",
         },
     )
 
@@ -762,6 +934,7 @@ async def version_update(
     engine: str | None = Form(None, max_length=120),
     language: str = Form(""),
     is_translation: bool = Form(False),
+    use_for_online_play: bool = Form(False),
     download_url: str | None = Form(None),
     release_year: str | None = Form(None),
     status_value: str = Form("MISSING"),
@@ -817,11 +990,12 @@ async def version_update(
     db.commit()
     if chunked_upload:
         discard_upload(chunked_upload.upload_id)
+    archive_change = None
     if changes:
         action = ChangelogAction.UPDATED
         if old_status == VersionStatus.MISSING and v.status == VersionStatus.ARCHIVED:
             action = ChangelogAction.FULFILLED
-        log_change(
+        archive_change = log_change(
             db,
             action=action,
             fangame=game,
@@ -830,6 +1004,13 @@ async def version_update(
             staff=user,
         )
     refresh_archive_metrics(db)
+    try:
+        if use_for_online_play:
+            await _activate_online_play(db, game, v, user, archive_change)
+        elif v.use_for_online_play:
+            await _deactivate_online_play(db, game, v, user)
+    except (OnlinePlayError, OSError) as exc:
+        return _online_play_error_redirect(game.id, v.id, exc, use_for_online_play)
     return RedirectResponse(
         url=f"/admin/games/{game_id}/versions", status_code=status.HTTP_303_SEE_OTHER
     )
@@ -844,6 +1025,13 @@ def version_delete(
 ):
     game = _get_game_or_404(db, game_id)
     v = _get_version_for_game_or_404(db, game_id, version_id)
+    online_build = db.execute(
+        select(OnlinePlayBuild).where(OnlinePlayBuild.version_id == v.id)
+    ).scalar_one_or_none()
+    if online_build:
+        remove_online_game(online_build.folder_name)
+        db.delete(online_build)
+        v.use_for_online_play = False
     if not _archive_directory_is_shared(db, v, excluding_version_ids={v.id}):
         remove_version_files(v)
     log_change(
@@ -851,8 +1039,10 @@ def version_delete(
         action=ChangelogAction.REMOVED,
         fangame=game,
         version=v,
-        summary=build_summary(
-            ChangelogAction.REMOVED, game, v
+        summary=(
+            "Also removed from online play."
+            if online_build
+            else build_summary(ChangelogAction.REMOVED, game, v)
         ),
         staff=user,
     )
@@ -938,12 +1128,13 @@ def review_form(
             "canonical_path_example": example_path,
             "settings": settings,
             "csrf_token": request.cookies.get("csrf_token", ""),
+            "online_play_error": request.query_params.get("online_play_error"),
         },
     )
 
 
 @router.post("/submissions/{submission_id}/review")
-def review_submission(
+async def review_submission(
     request: Request,
     submission_id: int,
     db: Session = Depends(get_db_session),
@@ -955,6 +1146,7 @@ def review_submission(
     fangame_search: str | None = Form(None),
     language: str | None = Form(None),
     is_translation: bool = Form(False),
+    use_for_online_play: bool = Form(False),
     version: str | None = Form(None),
     release_year: str | None = Form(None),
 ):
@@ -1045,6 +1237,7 @@ def review_submission(
 
     # Move uploaded temp file into canonical archive path if present.
     final_path: Path | None = None
+    archive_change: ChangelogEntry | None = None
     if sub.file_path and is_version_submission:
         source = Path(sub.file_path)
         if source.exists():
@@ -1131,7 +1324,7 @@ def review_submission(
         else:
             change_action = ChangelogAction.UPDATED
             change_verb = "updated"
-        log_change(
+        archive_change = log_change(
             db,
             action=change_action,
             fangame=game,
@@ -1182,6 +1375,11 @@ def review_submission(
     sub.status = SubmissionStatus.APPROVED
     db.commit()
     refresh_archive_metrics(db)
+    if is_version_submission and use_for_online_play:
+        try:
+            await _activate_online_play(db, game, v, user, archive_change)
+        except (OnlinePlayError, OSError) as exc:
+            return _submission_online_play_error_redirect(sub.id, exc)
     return RedirectResponse(url="/admin/submissions", status_code=status.HTTP_303_SEE_OTHER)
 
 

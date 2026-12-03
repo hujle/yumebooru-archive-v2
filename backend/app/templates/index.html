@@ -4,8 +4,7 @@
   <section class="hero">
     <h1>Yume Nikki Fangames Archive</h1>
     <p class="hero-meta">
-      Last update: {{ metrics.last_updated_at.strftime('%B %d, %Y') if metrics.last_updated_at else '—' }}
-      · Total size: {{ "%.2f"|format(metrics.total_size_gb) }} GB
+      All fangames were either taken from publicly available sources or submitted by our contributors during the creation of this archive.
     </p>
 
     <div class="hero-actions">
@@ -53,9 +52,10 @@
         {% for entry in recent_changes %}
           <li>
             <div class="recent-entry-details">
-              <span class="badge {{ entry.action.value|lower }}">{{ entry.action.value|title }}</span>
+              <span class="badge {{ entry.display_action_class }}">{{ entry.display_action }}</span>
               <strong>{{ entry.title }}</strong>
               {% if entry.version_str %}v{{ entry.version_str }}{% endif %}
+              {% if entry.display_summary %}<span class="change-summary">{{ entry.display_summary }}</span>{% endif %}
             </div>
             <time class="entry-timestamp" datetime="{{ entry.created_at.isoformat() }}">
               <span>{{ entry.created_at.strftime('%Y-%m-%d') }}</span>

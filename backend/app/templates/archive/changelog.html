@@ -12,9 +12,10 @@
         {% for entry in entries %}
           <li class="changelog-entry">
             <div class="changelog-entry-details">
-              <span class="badge {{ entry.action.value|lower }}">{{ entry.action.value|title }}</span>
+              <span class="badge {{ entry.display_action_class }}">{{ entry.display_action }}</span>
               <strong>{{ entry.title }}</strong>
               {% if entry.version_str %}v{{ entry.version_str }}{% endif %}
+              {% if entry.display_summary %}<span class="change-summary">{{ entry.display_summary }}</span>{% endif %}
             </div>
             <time class="entry-timestamp changelog-entry-date" datetime="{{ entry.created_at.isoformat() }}">
               <span>{{ entry.created_at.strftime('%Y-%m-%d') }}</span>

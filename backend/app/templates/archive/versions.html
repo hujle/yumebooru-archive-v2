@@ -3,6 +3,13 @@
 {% block content %}
   <h1 class="page-title">{{ title }}</h1>
 
+  {% if online_play_error %}
+    <div class="card" role="alert">
+      <strong>Online Play build failed:</strong> {{ online_play_error }}
+      <p>The archived version was saved; the existing online build was left unchanged.</p>
+    </div>
+  {% endif %}
+
   <div class="actions">
     <a class="button" href="/admin/games/{{ game.id }}/versions/new">New Version</a>
     <a class="button secondary" href="/admin/games">Back to Games</a>

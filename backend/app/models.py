@@ -12,6 +12,7 @@ from sqlalchemy import (
     Integer,
     String,
     Text,
+    UniqueConstraint,
     create_engine,
 )
 from sqlalchemy.orm import (
@@ -193,12 +194,35 @@ class FangameVersion(Base):
     status: Mapped[VersionStatus] = mapped_column(
         Enum(VersionStatus), default=VersionStatus.MISSING
     )
+    use_for_online_play: Mapped[bool] = mapped_column(Boolean, default=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=now_utc, onupdate=now_utc
     )
 
     fangame: Mapped["Fangame"] = relationship(back_populates="versions")
+
+
+class OnlinePlayBuild(Base):
+    __tablename__ = "online_play_builds"
+    __table_args__ = (
+        UniqueConstraint("fangame_id", name="uq_online_play_build_game"),
+    )
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    folder_name: Mapped[str] = mapped_column(String(255), unique=True, index=True)
+    fangame_id: Mapped[int | None] = mapped_column(
+        ForeignKey("fangames.id", ondelete="SET NULL"), nullable=True, index=True
+    )
+    version_id: Mapped[int | None] = mapped_column(
+        ForeignKey("fangame_versions.id", ondelete="SET NULL"),
+        nullable=True,
+        index=True,
+        unique=True,
+    )
+    version_label: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    language: Mapped[str | None] = mapped_column(String(120), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=now_utc)
 
 
 class Submission(Base):

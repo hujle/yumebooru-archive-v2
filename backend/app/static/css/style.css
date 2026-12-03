@@ -417,6 +417,7 @@ table.data-table .archived { color: var(--text); }
 .badge.updated { background: var(--surface-3); color: var(--text-dim); }
 .badge.removed { background: var(--surface-2); color: var(--text-muted); }
 .badge.fulfilled { background: var(--surface-3); color: var(--text); }
+.badge.play-online { background: var(--surface-3); color: var(--text); }
 
 .alert {
   border: 1px solid var(--border);
@@ -702,6 +703,12 @@ footer.site-footer .container { padding: 0; }
   flex-wrap: wrap;
   flex: 1 1 14rem;
   min-width: 0;
+}
+
+.change-summary {
+  flex-basis: 100%;
+  color: var(--text-dim);
+  font-size: 0.9rem;
 }
 
 .entry-timestamp {

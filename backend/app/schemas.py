@@ -77,6 +77,7 @@ class FangameVersionBase(BaseModel):
     version: str = Field(default="", max_length=120)
     language: str = Field(default="", max_length=120)
     is_translation: bool = False
+    use_for_online_play: bool = False
     download_url: str | None = None
     release_year: int | None = Field(None, ge=1990, le=2100)
     status: Literal["ARCHIVED", "MISSING"] = "MISSING"
@@ -91,6 +92,7 @@ class FangameVersionUpdate(BaseModel):
     version: str | None = None
     language: str | None = None
     is_translation: bool | None = None
+    use_for_online_play: bool | None = None
     download_url: str | None = None
     release_year: int | None = Field(None, ge=1990, le=2100)
     status: Literal["ARCHIVED", "MISSING"] | None = None

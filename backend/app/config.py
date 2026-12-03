@@ -32,12 +32,14 @@ class Settings(BaseSettings):
     # Relative values are resolved against the project root for stable paths
     # regardless of whether uvicorn is started from /backend or from the repo root.
     archive_root_dir: Path = Path("data/archive")
+    online_play_root_dir: Path = Path("data/play")
     torrents_dir: Path = Path("data/torrents")
     uploads_tmp_dir: Path = Path("data/uploads_tmp")
 
     def model_post_init(self, __context) -> None:
         # Resolve relative path settings against the project root once after loading.
         self.archive_root_dir = self._resolve_path(self.archive_root_dir)
+        self.online_play_root_dir = self._resolve_path(self.online_play_root_dir)
         self.torrents_dir = self._resolve_path(self.torrents_dir)
         self.uploads_tmp_dir = self._resolve_path(self.uploads_tmp_dir)
 

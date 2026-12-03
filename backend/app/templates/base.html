@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>{{ title }} — {{ config.app_name }}</title>
+  <title>{{ title }}</title>
   <script>
     (() => {
       const saved = localStorage.getItem('theme');
@@ -11,6 +11,7 @@
       document.documentElement.setAttribute('data-theme', saved || (prefersDark ? 'dark' : 'light'));
     })();
   </script>
+  <link rel="icon" href="/static/img/favicon.ico" type="image/x-icon">
   <link rel="stylesheet" href="/static/css/style.css">
   <link rel="stylesheet" href="https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.5.0/css/all.min.css">
   <script src="https://unpkg.com/htmx.org@1.9.12" crossorigin="anonymous"></script>
@@ -28,6 +29,7 @@
         <a href="/">Home</a>
         <a href="/spreadsheet">Spreadsheet</a>
         <a href="/browse">Browse</a>
+        <a href="/play">Play Online</a>
         <a href="/changelog">Changelog</a>
         <a href="/contributors">Contributors</a>
         <a href="/submit">Submit</a>

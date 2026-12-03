@@ -3,6 +3,13 @@
 {% block content %}
   <h1 class="page-title">{{ title }}</h1>
 
+  {% if online_play_error %}
+    <div class="card" role="alert">
+      <strong>Online Play build failed:</strong> {{ online_play_error }}
+      <p>The archived version was saved; the existing online build was left unchanged.</p>
+    </div>
+  {% endif %}
+
   <div class="card" style="max-width:620px;">
     <form method="post" action="{% if version %}/admin/games/{{ game.id }}/versions/{{ version.id }}{% else %}/admin/games/{{ game.id }}/versions{% endif %}" enctype="multipart/form-data" class="form-stacked">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
@@ -32,6 +39,13 @@
           Translation / Fan-made translation
         </label>
       </fieldset>
+
+      <label class="radio" style="display:inline-flex;align-items:center;gap:0.5rem;">
+        <input type="checkbox" name="use_for_online_play" value="true"
+               {% if (version and version.use_for_online_play) or online_play_requested %}checked{% endif %}>
+        Use this version for online play
+      </label>
+      <p class="field-hint">This builds an EasyRPG Web Player copy from the uploaded RPG Maker 2000/2003 archive. Enabling another version replaces the current online build for this game.</p>
 
       {% if version and version.file_path %}
         <div class="field-hint">

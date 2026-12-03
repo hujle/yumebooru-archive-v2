@@ -2,10 +2,12 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import os
 import shutil
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib.parse import quote
 
 import aiofiles
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
@@ -22,6 +24,7 @@ from app.models import (
     FangameStatus,
     FangameVersion,
     GameEngine,
+    OnlinePlayBuild,
     Submission,
     SubmissionStatus,
     User,
@@ -29,7 +32,11 @@ from app.models import (
     now_utc,
 )
 from app.schemas import SubmissionCreate
-from app.services.changelog import build_summary, log_change
+from app.services.changelog import (
+    build_summary,
+    log_change,
+    prepare_changelog_entries,
+)
 from app.services.chunked_uploads import (
     discard_upload,
     get_completed_upload,
@@ -43,6 +50,10 @@ from app.services.filesystem import (
     sanitize_archive_path,
 )
 from app.services.metrics import refresh_archive_metrics
+from app.services.online_play_service import (
+    sanitize_online_game_name,
+    sync_existing_online_builds,
+)
 from app.services.torrent import get_master_torrent_info, master_torrent_path, regenerate_master_torrent
 
 router = APIRouter(tags=["public"])
@@ -109,13 +120,122 @@ def _spreadsheet_rows(games: list[Fangame]) -> list[dict]:
     return rows
 
 
+@router.get("/play", response_class=HTMLResponse)
+def play_online_page(
+    request: Request,
+    q: str = "",
+    db: Session = Depends(get_db_session),
+):
+    from app.main import templates
+
+    sync_existing_online_builds(db)
+    builds = (
+        db.execute(select(OnlinePlayBuild).order_by(OnlinePlayBuild.folder_name))
+        .scalars()
+        .all()
+    )
+    games_by_id = {
+        game.id: game
+        for game in db.execute(select(Fangame)).scalars().all()
+    }
+    rows = []
+    for build in builds:
+        game = games_by_id.get(build.fangame_id)
+        version = db.get(FangameVersion, build.version_id) if build.version_id else None
+        if not (settings.online_play_root_dir / "games" / build.folder_name).is_dir():
+            continue
+        rows.append(
+            {
+                "folder_name": build.folder_name,
+                "title": game.title if game else build.folder_name,
+                "author": game.author if game and game.author else "—",
+                "version_label": (
+                    f"v{build.version_label or '—'} "
+                    f"({build.language or 'Language unspecified'})"
+                    if build.version_id
+                    else "Prepared build (version not linked)"
+                ),
+                "play_url": f"/play/{quote(build.folder_name, safe='')}",
+                "game_url": f"/games/{game.id}" if game else None,
+                "download_url": (
+                    f"/download/{version.file_path}"
+                    if version and version.file_path
+                    else version.download_url
+                    if version
+                    else None
+                ),
+            }
+        )
+    if q.strip():
+        search = q.strip().casefold()
+        rows = [
+            row
+            for row in rows
+            if any(
+                search in str(row[field] or "").casefold()
+                for field in ("title", "author", "version_label")
+            )
+        ]
+    return templates.TemplateResponse(
+        "archive/play.html",
+        {
+            "request": request,
+            "title": "Play Online",
+            "games": rows,
+            "q": q,
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.get("/play/{game_name}", response_class=HTMLResponse)
+def play_online_game(
+    game_name: str,
+    db: Session = Depends(get_db_session),
+):
+    sync_existing_online_builds(db)
+    if sanitize_online_game_name(game_name) != game_name:
+        raise HTTPException(status_code=404, detail="Online game not found")
+    build = db.execute(
+        select(OnlinePlayBuild).where(OnlinePlayBuild.folder_name == game_name)
+    ).scalar_one_or_none()
+    game_dir = settings.online_play_root_dir / "games" / game_name
+    if not build or not game_dir.is_dir() or game_dir.is_symlink():
+        raise HTTPException(status_code=404, detail="Online game not found")
+
+    player_index = settings.online_play_root_dir / "index.html"
+    if not player_index.is_file():
+        raise HTTPException(
+            status_code=503, detail="The EasyRPG Web Player is not available."
+        )
+    try:
+        player_html = player_index.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise HTTPException(
+            status_code=503, detail="The EasyRPG Web Player could not be loaded."
+        ) from exc
+
+    if player_html.count("game: undefined") != 1 or player_html.count("<head>") != 1:
+        raise HTTPException(
+            status_code=503,
+            detail="The EasyRPG Web Player configuration is not supported.",
+        )
+    player_html = player_html.replace(
+        "game: undefined", f"game: {json.dumps(game_name)}", 1
+    )
+    player_html = player_html.replace(
+        "<head>", '<head>\n  <base href="/easyrpg/">', 1
+    )
+    return HTMLResponse(content=player_html)
+
+
 @router.get("/", response_class=HTMLResponse)
 def index(request: Request, db: Session = Depends(get_db_session)):
     from app.main import templates
 
     metrics = get_archive_metrics(db)
     info = get_master_torrent_info()
-    recent = (
+    recent = prepare_changelog_entries(
         db.execute(select(ChangelogEntry).order_by(ChangelogEntry.created_at.desc()).limit(10))
         .unique()
         .scalars()
@@ -269,7 +389,7 @@ def changelog_page(
 ):
     from app.main import templates
 
-    entries = (
+    entries = prepare_changelog_entries(
         db.execute(select(ChangelogEntry).order_by(ChangelogEntry.created_at.desc()))
         .unique()
         .scalars()
@@ -288,7 +408,7 @@ def changelog_page(
 
 @router.get("/changelog.rss")
 def changelog_rss(db: Session = Depends(get_db_session)):
-    entries = (
+    entries = prepare_changelog_entries(
         db.execute(select(ChangelogEntry).order_by(ChangelogEntry.created_at.desc()).limit(100))
         .unique()
         .scalars()
@@ -297,14 +417,14 @@ def changelog_rss(db: Session = Depends(get_db_session)):
     base = settings.public_base_url.rstrip("/")
     items = ""
     for e in entries:
-        title = f"{e.action.value}: {e.title}" + (f" v{e.version_str}" if e.version_str else "")
+        title = f"{e.display_action}: {e.title}" + (f" v{e.version_str}" if e.version_str else "")
         link = f"{base}/games/{e.fangame_id}" if e.fangame_id else base
         pub = e.created_at.strftime("%a, %d %b %Y %H:%M:%S GMT") if e.created_at else ""
         items += f"""
         <item>
             <title>{title}</title>
             <link>{link}</link>
-            <description>{e.summary}</description>
+            <description>{e.display_summary}</description>
             <pubDate>{pub}</pubDate>
             <guid>{base}/changelog/{e.id}</guid>
         </item>
@@ -586,7 +706,7 @@ async def submit(
     # Notify admin(s) if SMTP configured
     admin_emails = [u.email for u in db.execute(select(User)).unique().scalars().all() if u.is_superadmin]
     if admin_emails and settings.smtp_host:
-        subject = "New Yume Archive submission awaiting review"
+        subject = "New Yume Nikki Fangames Archive submission awaiting review"
         body = (
             f"A new submission has been received:\n\n"
             f"Title: {title}\nKind: {kind}\n"

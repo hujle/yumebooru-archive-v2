@@ -15,11 +15,13 @@ from app.auth import generate_csrf_token, get_current_user, hash_password
 from app.config import settings
 from app.models import (
     Base,
+    SessionLocal,
     User,
     engine,
     get_db,
 )
 from app.routers import admin, auth, public, uploads
+from app.services.online_play_service import sync_existing_online_builds
 from app.services.torrent import regenerate_master_torrent
 from app.dependencies import get_db_session
 
@@ -77,6 +79,17 @@ def _ensure_game_engine_columns() -> None:
                             "WHERE engine IS NULL"
                         )
                     )
+    version_columns = {
+        column["name"] for column in inspect(engine).get_columns("fangame_versions")
+    }
+    if "use_for_online_play" not in version_columns:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE fangame_versions "
+                    "ADD COLUMN use_for_online_play BOOLEAN NOT NULL DEFAULT FALSE"
+                )
+            )
 
 
 def seed_admin():
@@ -113,6 +126,11 @@ async def lifespan(app: FastAPI):
     Base.metadata.create_all(bind=engine)
     _ensure_game_engine_columns()
     seed_admin()
+    with SessionLocal() as db:
+        try:
+            sync_existing_online_builds(db)
+        except (OSError, ValueError) as exc:
+            print(f"[ONLINE PLAY] Startup sync failed: {exc}")
     # Initial torrent generation if archive exists
     try:
         regenerate_master_torrent()
@@ -137,6 +155,11 @@ app.add_middleware(
 
 
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
+app.mount(
+    "/easyrpg",
+    StaticFiles(directory=str(settings.online_play_root_dir), check_dir=False),
+    name="easyrpg",
+)
 
 
 @app.middleware("http")

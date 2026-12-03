@@ -3,6 +3,13 @@
 {% block content %}
   <h1 class="page-title">Review Submission #{{ submission.id }}</h1>
 
+  {% if online_play_error %}
+    <div class="card" role="alert">
+      <strong>Online Play build failed:</strong> {{ online_play_error }}
+      <p>The contribution was approved and its archive entry was saved; the existing online build was left unchanged.</p>
+    </div>
+  {% endif %}
+
   <div class="card">
     <h3>Submitted Details</h3>
     <div class="details-grid">
@@ -110,6 +117,14 @@
 
       <label for="release_year">Release Year</label>
       <input id="release_year" name="release_year" type="number" min="1990" max="2100">
+
+      {% if submission.kind.value != 'METADATA' %}
+        <label class="radio" style="display:inline-flex;align-items:center;gap:0.5rem;">
+          <input type="checkbox" name="use_for_online_play" value="true">
+          Use this version for online play
+        </label>
+        <p class="field-hint">When checked, approval builds this uploaded RPG Maker 2000/2003 archive for the EasyRPG Web Player.</p>
+      {% endif %}
 
       <label for="admin_notes">Admin Notes</label>
       <textarea id="admin_notes" name="admin_notes" rows="3"></textarea>

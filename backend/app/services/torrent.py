@@ -31,7 +31,7 @@ def regenerate_master_torrent() -> tuple[Path, str]:
         path=str(root),
         name="Yume_Nikki_Fangames_Archive",
         comment="Yume Nikki Fangames Archive - master torrent",
-        created_by="Yume Archive / torf",
+        created_by="Yume Nikki Fangames Archive / torf",
         private=False,
     )
     # Primary announce URL

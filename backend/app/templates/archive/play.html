@@ -1,0 +1,51 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">Play Online</h1>
+  <p>Play fangames prepared for the EasyRPG Web Player. Progress is saved in this browser.</p>
+
+  <form method="get" action="/play" class="search-bar" role="search">
+    <input id="play-search" name="q" type="search" value="{{ q }}" placeholder="Title, author, or version" aria-label="Search games">
+    <button class="button" type="submit">Search</button>
+  </form>
+
+  {% if games %}
+    <div class="table-wrap">
+      <table class="data-table">
+        <thead>
+          <tr>
+            <th>Game</th>
+            <th>Author</th>
+            <th>Online Version</th>
+            <th>Actions</th>
+          </tr>
+        </thead>
+        <tbody>
+          {% for game in games %}
+            <tr>
+              <td>
+                {% if game.game_url %}<a href="{{ game.game_url }}">{{ game.title }}</a>{% else %}{{ game.title }}{% endif %}
+              </td>
+              <td>{{ game.author }}</td>
+              <td>{{ game.version_label }}</td>
+              <td>
+                <div class="row-actions">
+                  <a class="button small" href="{{ game.play_url }}">Play Now</a>
+                  {% if game.download_url %}
+                    <a class="button small secondary" href="{{ game.download_url }}">Download</a>
+                  {% elif game.game_url %}
+                    <a class="button small secondary" href="{{ game.game_url }}">Archive Entry</a>
+                  {% endif %}
+                </div>
+              </td>
+            </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+    </div>
+  {% else %}
+    <div class="card">
+      {% if q %}No online games match “{{ q }}”.{% else %}No online-playable games are available yet.{% endif %}
+    </div>
+  {% endif %}
+{% endblock %}

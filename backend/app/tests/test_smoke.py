@@ -54,6 +54,7 @@ def test_index():
         response = client.get("/")
         assert response.status_code == 200
         assert "Yume Nikki Fangames Archive" in response.text
+        assert 'rel="icon" href="/static/img/favicon.ico"' in response.text
         assert response.headers["cache-control"] == "no-store"
         assert response.headers["cloudflare-cdn-cache-control"] == "no-store"
         assert response.text.index("localStorage.getItem('theme')") < response.text.index(
@@ -61,11 +62,348 @@ def test_index():
         )
 
 
+def test_changelog_summaries_are_concise_and_distinguish_online_activity():
+    from app.models import ChangelogAction, ChangelogEntry
+    from app.services.changelog import prepare_changelog_entries
+
+    archive_edit = ChangelogEntry(
+        action=ChangelogAction.UPDATED,
+        title="Example",
+        version_str="0.5",
+        summary=(
+            "Updated version 0.5 (English) of Example. Changes: "
+            "language: French → English, file: game.zip, "
+            "file_path: Example/0.5/game.zip"
+        ),
+    )
+    online_add = ChangelogEntry(
+        action=ChangelogAction.ADDED,
+        title="Example",
+        version_str="0.5",
+        summary="Added Example version 0.5 (English) to Play Online.",
+    )
+    combined_add = ChangelogEntry(
+        action=ChangelogAction.ADDED,
+        title="Example",
+        version_str="0.5",
+        summary="Approved submission #1: added Example. Also made available for online play.",
+    )
+
+    prepare_changelog_entries([archive_edit, online_add, combined_add])
+
+    assert archive_edit.display_summary == "Language and archive updated."
+    assert "game.zip" not in archive_edit.display_summary
+    assert online_add.display_action == "Play Online"
+    assert online_add.display_summary == "Made available for online play."
+    assert combined_add.display_action == "Added"
+    assert combined_add.display_summary == "Also made available for online play."
+
+
 def test_static_assets_are_not_marked_no_store():
     with TestClient(app) as client:
         response = client.get("/static/css/style.css")
         assert response.status_code == 200
         assert response.headers.get("cache-control") != "no-store"
+        favicon = client.get("/static/img/favicon.ico")
+        assert favicon.status_code == 200
+        assert favicon.headers["content-type"].startswith("image/")
+
+
+def test_play_catalog_shows_database_build_and_native_player_url(monkeypatch, tmp_path):
+    import uuid
+
+    from app.config import settings
+    from app.models import Fangame, FangameVersion, OnlinePlayBuild, SessionLocal
+    from app.services.online_play_service import sanitize_online_game_name
+
+    player_root = tmp_path / "player"
+    game_title = f"Online Catalog {uuid.uuid4().hex}"
+    folder_name = sanitize_online_game_name(game_title)
+    game_root = player_root / "games" / folder_name
+    game_root.mkdir(parents=True)
+    (player_root / "index.html").write_text(
+        '<html><head></head><body><script>'
+        "createEasyRpgPlayer({ game: undefined });"
+        "</script></body></html>"
+    )
+    (game_root / "RPG_RT.ldb").write_text("database")
+    (game_root / "RPG_RT.lmt").write_text("map tree")
+    monkeypatch.setattr(settings, "online_play_root_dir", player_root)
+
+    with TestClient(app) as client:
+        with SessionLocal() as db:
+            game = Fangame(title=game_title, author="Online Test Author")
+            db.add(game)
+            db.flush()
+            version = FangameVersion(
+                fangame_id=game.id,
+                version="0.104",
+                language="English",
+                download_url="https://example.test/game.zip",
+                use_for_online_play=True,
+            )
+            db.add(version)
+            db.flush()
+            build = (
+                db.query(OnlinePlayBuild)
+                .filter_by(folder_name=folder_name)
+                .one()
+            )
+            build.fangame_id = game.id
+            build.version_id = version.id
+            build.version_label = version.version
+            build.language = version.language
+            db.commit()
+            game_id = game.id
+
+        response = client.get("/play", params={"q": "Online Test Author"})
+
+        assert response.status_code == 200
+        assert game_title in response.text
+        assert "Online Test Author" in response.text
+        assert "v0.104 (English)" in response.text
+        assert 'class="search-bar"' in response.text
+        assert f"/games/{game_id}" in response.text
+        assert f'href="/play/{folder_name}"' in response.text
+        assert "Play Online" in response.text
+        player = client.get(f"/play/{folder_name}")
+        assert player.status_code == 200
+        assert f'game: "{folder_name}"' in player.text
+        assert "game: undefined" not in player.text
+        assert '<base href="/easyrpg/">' in player.text
+
+
+def test_online_version_selection_replaces_build_and_edit_can_disable(
+    monkeypatch, tmp_path
+):
+    import uuid
+
+    import app.routers.admin as admin_router
+    from app.config import settings
+    from app.models import ChangelogEntry, FangameVersion, OnlinePlayBuild, SessionLocal
+    from app.services.online_play_service import sanitize_online_game_name
+
+    archive_root = tmp_path / "archive"
+    play_root = tmp_path / "player"
+    monkeypatch.setattr(settings, "archive_root_dir", archive_root)
+    monkeypatch.setattr(settings, "online_play_root_dir", play_root)
+    deploy_calls = []
+
+    def fake_deploy(archive_path, game_name, root_dir):
+        folder = sanitize_online_game_name(game_name)
+        game_dir = Path(root_dir) / "games" / folder
+        game_dir.mkdir(parents=True, exist_ok=True)
+        (game_dir / "RPG_RT.ldb").write_text("database")
+        (game_dir / "RPG_RT.lmt").write_text("map tree")
+        (game_dir / "index.json").write_text("{}")
+        deploy_calls.append((archive_path, folder))
+        return folder
+
+    monkeypatch.setattr(admin_router, "deploy_online_game", fake_deploy)
+    game_title = f"Online Selection {uuid.uuid4().hex}"
+
+    with TestClient(app) as client:
+        csrf = _get_csrf(client)
+        login = client.post(
+            "/login",
+            data={
+                "username": "admin",
+                "password": "test-admin-password",
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert login.status_code == 303
+        created_game = client.post(
+            "/admin/games",
+            data={"title": game_title, "status": "MISSING", "csrf_token": csrf},
+            follow_redirects=False,
+        )
+        game_id = int(created_game.headers["location"].split("/")[3])
+
+        version_ids = []
+        for version_text in ("0.1", "0.2"):
+            created_version = client.post(
+                f"/admin/games/{game_id}/versions",
+                data={
+                    "version": version_text,
+                    "language": "English",
+                    "status_value": "ARCHIVED",
+                    "use_for_online_play": "true",
+                    "csrf_token": csrf,
+                },
+                files={"file": ("game.zip", b"archive data", "application/zip")},
+                follow_redirects=False,
+            )
+            assert created_version.status_code == 303
+            with SessionLocal() as db:
+                version = (
+                    db.query(FangameVersion)
+                    .filter_by(fangame_id=game_id, version=version_text)
+                    .one()
+                )
+                version_ids.append(version.id)
+
+        with SessionLocal() as db:
+            versions = (
+                db.query(FangameVersion)
+                .filter_by(fangame_id=game_id)
+                .order_by(FangameVersion.id)
+                .all()
+            )
+            assert [version.use_for_online_play for version in versions] == [
+                False,
+                True,
+            ]
+            build = db.query(OnlinePlayBuild).filter_by(fangame_id=game_id).one()
+            assert build.version_id == version_ids[1]
+            assert build.version_label == "0.2"
+            assert build.language == "English"
+            version_changes = (
+                db.query(ChangelogEntry)
+                .filter_by(version_id=version_ids[1])
+                .all()
+            )
+            assert len(version_changes) == 1
+            assert version_changes[0].summary == "Also updated online-play build."
+        changelog = client.get("/changelog").text
+        recent_changes = client.get("/").text
+        assert "Also made available for online play." in changelog
+        assert "Also updated the online-play build." in changelog
+        assert "Also made available for online play." in recent_changes
+        assert "Also updated the online-play build." in recent_changes
+        assert "Added version" not in changelog
+        assert "Changes:" not in changelog
+
+        disabled = client.post(
+            f"/admin/games/{game_id}/versions/{version_ids[1]}",
+            data={
+                "version": "0.2",
+                "language": "English",
+                "is_translation": "false",
+                "status_value": "ARCHIVED",
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert disabled.status_code == 303
+        disabled_changelog = client.get("/changelog").text
+        assert '<span class="badge play-online">Play Online</span>' in disabled_changelog
+        assert "Removed from online play." in disabled_changelog
+        assert not (
+            play_root
+            / "games"
+            / sanitize_online_game_name(game_title)
+        ).exists()
+        with SessionLocal() as db:
+            assert (
+                db.query(FangameVersion)
+                .filter_by(id=version_ids[1])
+                .one()
+                .use_for_online_play
+                is False
+            )
+            assert db.query(OnlinePlayBuild).filter_by(fangame_id=game_id).count() == 0
+        assert len(deploy_calls) == 2
+
+
+def test_submission_approval_can_build_online_version(monkeypatch, tmp_path):
+    import uuid
+
+    import app.routers.admin as admin_router
+    from app.config import settings
+    from app.models import (
+        ChangelogEntry,
+        Fangame,
+        FangameVersion,
+        OnlinePlayBuild,
+        SessionLocal,
+        Submission,
+        SubmissionKind,
+    )
+    from app.services.online_play_service import sanitize_online_game_name
+
+    archive_root = tmp_path / "archive"
+    play_root = tmp_path / "player"
+    uploads_root = tmp_path / "uploads"
+    uploads_root.mkdir()
+    monkeypatch.setattr(settings, "archive_root_dir", archive_root)
+    monkeypatch.setattr(settings, "online_play_root_dir", play_root)
+
+    def fake_deploy(_archive_path, title, _root_dir):
+        folder_name = sanitize_online_game_name(title)
+        (play_root / "games" / folder_name).mkdir(parents=True, exist_ok=True)
+        return folder_name
+
+    monkeypatch.setattr(admin_router, "deploy_online_game", fake_deploy)
+    game_title = f"Reviewed Online Game {uuid.uuid4().hex}"
+    submission_path = uploads_root / "reviewed.zip"
+    submission_path.write_bytes(b"uploaded archive")
+
+    with TestClient(app) as client:
+        with SessionLocal() as db:
+            game = Fangame(title=game_title, author="Review Author")
+            db.add(game)
+            db.flush()
+            submission = Submission(
+                kind=SubmissionKind.NEW_VERSION,
+                title=game_title,
+                version="1.0",
+                language="English",
+                file_path=str(submission_path),
+            )
+            db.add(submission)
+            db.commit()
+            game_id = game.id
+            submission_id = submission.id
+
+        csrf = _get_csrf(client)
+        login = client.post(
+            "/login",
+            data={
+                "username": "admin",
+                "password": "test-admin-password",
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert login.status_code == 303
+        review_form = client.get(f"/admin/submissions/{submission_id}/review")
+        assert 'name="use_for_online_play"' in review_form.text
+
+        approval = client.post(
+            f"/admin/submissions/{submission_id}/review",
+            data={
+                "action": "APPROVE",
+                "fangame_id": str(game_id),
+                "version": "1.0",
+                "language": "English",
+                "is_translation": "false",
+                "use_for_online_play": "true",
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert approval.status_code == 303
+
+        with SessionLocal() as db:
+            version = (
+                db.query(FangameVersion)
+                .filter_by(fangame_id=game_id, version="1.0")
+                .one()
+            )
+            build = db.query(OnlinePlayBuild).filter_by(fangame_id=game_id).one()
+            assert version.use_for_online_play is True
+            assert build.version_id == version.id
+            assert build.version_label == "1.0"
+            assert build.language == "English"
+            changes = (
+                db.query(ChangelogEntry)
+                .filter_by(version_id=version.id)
+                .all()
+            )
+            assert len(changes) == 1
+            assert "Also made available for online play." in changes[0].summary
 
 
 def test_login_form():
