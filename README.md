@@ -61,6 +61,7 @@ pytest app/tests
 |---|---|---|
 | `DATABASE_URL` | `sqlite:///./data/db.sqlite` | DB connection |
 | `ARCHIVE_ROOT_DIR` | `./data/archive` | Root of archived files |
+| `ONLINE_PLAY_ROOT_DIR` | `./data/play` | Prepared EasyRPG Web Player root (requires `extra/easyrpg.soundfont`, `extra/gencache`, and `unar`) |
 | `TORRENTS_DIR` | `./data/torrents` | Output for `.torrent` files |
 | `UPLOADS_TMP_DIR` | `./data/uploads_tmp` | Temporary upload staging |
 | `MAX_UPLOAD_SIZE_BYTES` | `2147483648` | 2 GiB upload cap |
