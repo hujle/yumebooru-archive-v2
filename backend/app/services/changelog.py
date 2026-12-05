@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from datetime import date
 
 from sqlalchemy.orm import Session
 
@@ -149,6 +150,18 @@ def prepare_changelog_entries(
         entry.display_action_class = action_class
         entry.display_summary = summary
     return prepared
+
+
+def group_changelog_entries(
+    entries: Iterable[ChangelogEntry],
+) -> list[dict[str, object]]:
+    grouped: dict[date, list[ChangelogEntry]] = {}
+    for entry in entries:
+        grouped.setdefault(entry.created_at.date(), []).append(entry)
+    return [
+        {"date": change_date, "entries": day_entries}
+        for change_date, day_entries in grouped.items()
+    ]
 
 
 def build_summary(

@@ -6,25 +6,27 @@
     <a href="/changelog.rss">Subscribe via RSS</a>
   </p>
 
-  {% if entries %}
-    <div class="card">
-      <ul class="changelog-list">
-        {% for entry in entries %}
-          <li class="changelog-entry">
-            <div class="changelog-entry-details">
-              <span class="badge {{ entry.display_action_class }}">{{ entry.display_action }}</span>
-              <strong>{{ entry.title }}</strong>
-              {% if entry.version_str %}v{{ entry.version_str }}{% endif %}
-              {% if entry.display_summary %}<span class="change-summary">{{ entry.display_summary }}</span>{% endif %}
-            </div>
-            <time class="entry-timestamp changelog-entry-date" datetime="{{ entry.created_at.isoformat() }}">
-              <span>{{ entry.created_at.strftime('%Y-%m-%d') }}</span>
-              <span>{{ entry.created_at.strftime('%H:%M UTC') }}</span>
-            </time>
-          </li>
-        {% endfor %}
-      </ul>
-    </div>
+  {% if entry_groups %}
+    {% for group in entry_groups %}
+      <section class="card changelog-day-group">
+        <h2 class="change-day-heading">{{ group.date.strftime('%Y-%m-%d') }}</h2>
+        <ul class="changelog-list">
+          {% for entry in group.entries %}
+            <li class="changelog-entry">
+              <div class="changelog-entry-details">
+                <span class="badge {{ entry.display_action_class }}">{{ entry.display_action }}</span>
+                <strong>{{ entry.title }}</strong>
+                {% if entry.version_str %}v{{ entry.version_str }}{% endif %}
+                {% if entry.display_summary %}<span class="change-summary">{{ entry.display_summary }}</span>{% endif %}
+              </div>
+              <time class="entry-timestamp changelog-entry-date" datetime="{{ entry.created_at.isoformat() }}">
+                {{ entry.created_at.strftime('%H:%M UTC') }}
+              </time>
+            </li>
+          {% endfor %}
+        </ul>
+      </section>
+    {% endfor %}
   {% else %}
     <p class="empty-state">No changelog entries yet.</p>
   {% endif %}

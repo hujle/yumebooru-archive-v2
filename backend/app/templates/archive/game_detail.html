@@ -31,7 +31,7 @@
             <td>{{ v.version or '—' }}</td>
             <td>{{ v.engine or game.engine or '—' }}</td>
             <td>{{ v.language or '—' }}</td>
-            <td>{{ v.file_size|format_bytes if v.file_size else '—' }}</td>
+            <td data-sort-value="{{ v.file_size or 0 }}">{{ v.file_size|format_bytes if v.file_size else '—' }}</td>
             <td><span class="badge {{ v.status.value|lower }}">{{ v.status.value }}</span></td>
             <td>
               {% if v.file_path %}

@@ -1,7 +1,8 @@
 <table class="data-table spreadsheet-table">
   <thead>
     <tr>
-      <th class="col-title">Game Title</th>
+      <th class="col-version-count">Versions</th>
+      <th class="col-title" data-sort-default>Game Title</th>
       <th class="col-alts">Alternative Titles</th>
       <th class="col-author">Author</th>
       <th class="col-engine">Engine</th>
@@ -13,24 +14,59 @@
       <th class="col-status">Status</th>
     </tr>
   </thead>
-  <tbody>
-    {% for row in rows %}
-      <tr class="{% if row.status == 'MISSING' %}missing{% endif %}">
-        <td class="cell-title col-title"><strong>{{ row.title }}</strong></td>
+  {% for row in rows %}
+    {% set first_version = row.versions[0] if row.versions else none %}
+    <tbody data-sort-group>
+      <tr class="game-row {% if row.status == 'MISSING' %}missing{% endif %}">
+        <td class="col-version-count" data-sort-value="{{ row.versions|length }}">
+          {% if row.versions %}
+            <button type="button" class="version-toggle" data-toggle-versions
+                    data-game-title="{{ row.title }}"
+                    aria-label="Show {{ row.versions|length }} versions for {{ row.title }}"
+                    aria-expanded="false">
+              <span class="version-toggle-icon" aria-hidden="true">▸</span>
+              <span class="version-count">{{ row.versions|length }}</span>
+            </button>
+          {% else %}
+            0
+          {% endif %}
+        </td>
+        <td class="cell-title col-title">
+          <strong><a href="/games/{{ row.game_id }}">{{ row.title }}</a></strong>
+        </td>
         <td class="cell-alts col-alts">{{ row.alt_titles or '—' }}</td>
         <td class="cell-author col-author">{{ row.author or '—' }}</td>
         <td class="cell-engine col-engine">{{ row.engine or '—' }}</td>
-        <td class="cell-version col-version">{{ row.version }}</td>
-        <td class="cell-lang col-lang">{{ row.language }}</td>
-        <td class="cell-trans col-trans">{% if row.is_translation %}Yes{% else %}No{% endif %}</td>
-        <td class="cell-year col-year">{{ row.release_year or '—' }}</td>
-        <td class="cell-size col-size">{{ row.file_size_human }}</td>
-        <td class="cell-status col-status"><span class="badge {{ row.status|lower }}">{{ row.status }}</span></td>
+        <td class="cell-version col-version" data-sort-value="{{ first_version.version if first_version else '' }}">—</td>
+        <td class="cell-lang col-lang" data-sort-value="{{ first_version.language if first_version else '' }}">—</td>
+        <td class="cell-trans col-trans" data-sort-value="{{ 'Yes' if first_version and first_version.is_translation else 'No' }}">—</td>
+        <td class="cell-year col-year" data-sort-value="{{ row.release_year or '' }}">{{ row.release_year or '—' }}</td>
+        <td class="cell-size col-size" data-sort-value="{{ first_version.file_size or 0 if first_version else 0 }}">—</td>
+        <td class="cell-status col-status" data-sort-value="{{ row.status }}">
+          <span class="badge {{ row.status|lower }}">{{ row.status }}</span>
+        </td>
       </tr>
-    {% else %}
+      {% for version in row.versions %}
+        <tr class="version-row {% if version.status == 'MISSING' %}missing{% endif %}" data-version-row hidden>
+          <td class="col-version-count"></td>
+          <td class="cell-title col-title"></td>
+          <td class="cell-alts col-alts"></td>
+          <td class="cell-author col-author"></td>
+          <td class="cell-engine col-engine">{{ version.engine or row.engine or '—' }}</td>
+          <td class="cell-version col-version">{{ version.version }}</td>
+          <td class="cell-lang col-lang">{{ version.language or '—' }}</td>
+          <td class="cell-trans col-trans">{% if version.is_translation %}Yes{% else %}No{% endif %}</td>
+          <td class="cell-year col-year">{{ version.release_year or '—' }}</td>
+          <td class="cell-size col-size" data-sort-value="{{ version.file_size or 0 }}">{{ version.file_size_human }}</td>
+          <td class="cell-status col-status"><span class="badge {{ version.status|lower }}">{{ version.status }}</span></td>
+        </tr>
+      {% endfor %}
+    </tbody>
+  {% else %}
+    <tbody>
       <tr>
-        <td colspan="10" class="empty-state">No entries found.</td>
+        <td colspan="11" class="empty-state">No entries found.</td>
       </tr>
-    {% endfor %}
-  </tbody>
+    </tbody>
+  {% endfor %}
 </table>

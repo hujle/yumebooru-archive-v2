@@ -90,6 +90,17 @@ def _ensure_game_engine_columns() -> None:
                     "ADD COLUMN use_for_online_play BOOLEAN NOT NULL DEFAULT FALSE"
                 )
             )
+    if "display_order" not in version_columns:
+        with engine.begin() as connection:
+            connection.execute(
+                text(
+                    "ALTER TABLE fangame_versions "
+                    "ADD COLUMN display_order INTEGER NOT NULL DEFAULT 0"
+                )
+            )
+            connection.execute(
+                text("UPDATE fangame_versions SET display_order = id")
+            )
 
 
 def seed_admin():

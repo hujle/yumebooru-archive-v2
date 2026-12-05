@@ -26,6 +26,7 @@
           <th class="col-size">Size</th>
           <th class="col-year">Release Year</th>
           <th class="col-status">Status</th>
+          {% if can_reorder_versions %}<th class="col-order" data-sort-default>Order</th>{% endif %}
           <th class="col-actions">Actions</th>
         </tr>
       </thead>
@@ -44,9 +45,25 @@
                 —
               {% endif %}
             </td>
-            <td class="col-size">{{ v.file_size|format_bytes if v.file_size else '—' }}</td>
+            <td class="col-size" data-sort-value="{{ v.file_size or 0 }}">{{ v.file_size|format_bytes if v.file_size else '—' }}</td>
             <td class="col-year">{{ v.release_year or '—' }}</td>
             <td class="col-status"><span class="badge {{ v.status.value|lower }}">{{ v.status.value }}</span></td>
+            {% if can_reorder_versions %}
+              <td class="col-order" data-sort-value="{{ v.display_order }}">
+                <div class="row-actions">
+                  <form method="post" action="/admin/games/{{ game.id }}/versions/{{ v.id }}/order">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="direction" value="up">
+                    <button class="button small secondary" type="submit" aria-label="Move version {{ v.version }} up" {% if loop.first %}disabled{% endif %}>↑</button>
+                  </form>
+                  <form method="post" action="/admin/games/{{ game.id }}/versions/{{ v.id }}/order">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                    <input type="hidden" name="direction" value="down">
+                    <button class="button small secondary" type="submit" aria-label="Move version {{ v.version }} down" {% if loop.last %}disabled{% endif %}>↓</button>
+                  </form>
+                </div>
+              </td>
+            {% endif %}
             <td class="col-actions">
               <div class="row-actions">
                 <a class="button small secondary" href="/admin/games/{{ game.id }}/versions/{{ v.id }}/edit">Edit</a>

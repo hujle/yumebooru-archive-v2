@@ -152,7 +152,9 @@ class Fangame(Base):
     )
 
     versions: Mapped[list["FangameVersion"]] = relationship(
-        back_populates="fangame", cascade="all, delete-orphan"
+        back_populates="fangame",
+        cascade="all, delete-orphan",
+        order_by="(FangameVersion.display_order, FangameVersion.id)",
     )
 
     @property
@@ -195,6 +197,7 @@ class FangameVersion(Base):
         Enum(VersionStatus), default=VersionStatus.MISSING
     )
     use_for_online_play: Mapped[bool] = mapped_column(Boolean, default=False)
+    display_order: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime, default=now_utc)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=now_utc, onupdate=now_utc

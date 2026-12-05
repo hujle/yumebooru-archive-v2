@@ -8,7 +8,7 @@ from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import HTMLResponse, RedirectResponse
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -250,6 +250,15 @@ def _get_version_for_game_or_404(
     if version.fangame_id != game_id:
         raise HTTPException(status_code=404, detail="Version not found for this game")
     return version
+
+
+def _next_version_order(db: Session, game_id: int) -> int:
+    current_order = db.execute(
+        select(func.max(FangameVersion.display_order)).where(
+            FangameVersion.fangame_id == game_id
+        )
+    ).scalar_one()
+    return 0 if current_order is None else current_order + 1
 
 
 def _get_submission_or_404(db: Session, submission_id: int) -> Submission:
@@ -797,10 +806,49 @@ def versions_list(
             "user": user,
             "title": f"Versions: {game.title}",
             "game": game,
-            "versions": game.versions,
+            "versions": sorted(
+                game.versions,
+                key=lambda version: (version.display_order, version.id),
+            ),
+            "can_reorder_versions": user.has_permission(PERM_EDIT_ENTRIES),
             "csrf_token": request.cookies.get("csrf_token", ""),
             "online_play_error": request.query_params.get("online_play_error"),
         },
+    )
+
+
+@router.post("/games/{game_id}/versions/{version_id}/order")
+def version_reorder(
+    game_id: int,
+    version_id: int,
+    direction: str = Form(...),
+    db: Session = Depends(get_db_session),
+    user: User = Depends(PermissionChecker(PERM_EDIT_ENTRIES)),
+):
+    if direction not in {"up", "down"}:
+        raise HTTPException(status_code=400, detail="Invalid version order direction.")
+    game = _get_game_or_404(db, game_id)
+    versions = sorted(
+        game.versions,
+        key=lambda version: (version.display_order, version.id),
+    )
+    current_index = next(
+        (index for index, version in enumerate(versions) if version.id == version_id),
+        None,
+    )
+    if current_index is None:
+        raise HTTPException(status_code=404, detail="Version not found for this game")
+
+    target_index = current_index + (-1 if direction == "up" else 1)
+    if 0 <= target_index < len(versions):
+        moved_version = versions.pop(current_index)
+        versions.insert(target_index, moved_version)
+        for order, version in enumerate(versions):
+            version.display_order = order
+        db.commit()
+    return RedirectResponse(
+        url=f"/admin/games/{game_id}/versions",
+        status_code=status.HTTP_303_SEE_OTHER,
     )
 
 
@@ -861,6 +909,7 @@ async def version_create(
         download_url=download_url,
         release_year=release_year_int,
         status=VersionStatus(status_value),
+        display_order=_next_version_order(db, game.id),
     )
     db.add(v)
     if not game.engine and engine_name:
@@ -1282,7 +1331,10 @@ async def review_submission(
         v = (
             existing_missing_version
             if existing_missing_version is not None
-            else FangameVersion(fangame_id=game.id)
+            else FangameVersion(
+                fangame_id=game.id,
+                display_order=_next_version_order(db, game.id),
+            )
         )
         if engine_value is not None or existing_missing_version is None:
             v.engine = engine_value

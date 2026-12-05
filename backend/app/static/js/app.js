@@ -359,3 +359,111 @@ function attachCopyButtons() {
   });
 }
 attachCopyButtons();
+
+document.addEventListener('click', event => {
+  const toggle = event.target.closest('[data-toggle-versions]');
+  if (!toggle) return;
+  const group = toggle.closest('tbody[data-sort-group]');
+  if (!group) return;
+
+  const expanded = toggle.getAttribute('aria-expanded') === 'true';
+  group.querySelectorAll('tr[data-version-row]').forEach(row => {
+    row.hidden = expanded;
+  });
+  toggle.setAttribute('aria-expanded', String(!expanded));
+  toggle.setAttribute(
+    'aria-label',
+    `${expanded ? 'Show' : 'Hide'} ${toggle.querySelector('.version-count').textContent} versions for ${toggle.dataset.gameTitle}`
+  );
+  toggle.querySelector('.version-toggle-icon').textContent = expanded ? '▸' : '▾';
+});
+
+function sortTableByColumn(table, columnIndex, direction) {
+  const bodies = [...table.tBodies];
+  if (!bodies.length) return;
+  const collator = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+  const header = table.tHead?.rows[0]?.cells[columnIndex];
+  const sortByLink = /^(actions?|download)$/i.test(header?.textContent.trim() || '');
+  const compareRows = (left, right) => {
+    const leftCell = left.cells[columnIndex];
+    const rightCell = right.cells[columnIndex];
+    const leftValue = leftCell?.dataset.sortValue ||
+      leftCell?.querySelector('time')?.dateTime ||
+      leftCell?.querySelector('details > summary')?.textContent.trim() ||
+      (sortByLink && leftCell?.querySelector('a[href]')?.getAttribute('href')) ||
+      leftCell?.textContent.trim() || '';
+    const rightValue = rightCell?.dataset.sortValue ||
+      rightCell?.querySelector('time')?.dateTime ||
+      rightCell?.querySelector('details > summary')?.textContent.trim() ||
+      (sortByLink && rightCell?.querySelector('a[href]')?.getAttribute('href')) ||
+      rightCell?.textContent.trim() || '';
+    if (!leftValue && rightValue) return 1;
+    if (leftValue && !rightValue) return -1;
+    return collator.compare(leftValue, rightValue) * direction;
+  };
+
+  if (bodies.some(body => body.hasAttribute('data-sort-group'))) {
+    bodies.sort((left, right) => compareRows(left.rows[0], right.rows[0]));
+    bodies.forEach(body => table.appendChild(body));
+    return;
+  }
+
+  const body = bodies[0];
+  const rows = [...body.rows];
+  rows.sort(compareRows);
+  rows.forEach(row => body.appendChild(row));
+}
+
+function initializeSortableTables(root = document) {
+  root.querySelectorAll('table.data-table').forEach(table => {
+    if (table.dataset.sortableInitialized) return;
+    const headers = [...table.querySelectorAll(':scope > thead > tr > th')];
+    if (!headers.length) return;
+    table.dataset.sortableInitialized = 'true';
+    headers.forEach((header, index) => {
+      header.dataset.sortColumn = String(index);
+      header.tabIndex = 0;
+      header.setAttribute('aria-sort', 'none');
+      header.setAttribute('aria-label', `Sort by ${header.textContent.trim()}`);
+    });
+
+    const defaultHeader = headers.find(header => header.hasAttribute('data-sort-default')) ||
+      headers.find(header => /^(game title|title|name|username|contributor|game)$/i
+        .test(header.textContent.trim())) ||
+      headers[0];
+    const defaultIndex = Number(defaultHeader.dataset.sortColumn);
+    table.dataset.sortColumn = String(defaultIndex);
+    table.dataset.sortDirection = '1';
+    defaultHeader.setAttribute('aria-sort', 'ascending');
+    sortTableByColumn(table, defaultIndex, 1);
+  });
+}
+
+document.addEventListener('click', event => {
+  const header = event.target.closest('table.data-table thead th[data-sort-column]');
+  if (!header) return;
+  const table = header.closest('table.data-table');
+  const columnIndex = Number(header.dataset.sortColumn);
+  const sameColumn = Number(table.dataset.sortColumn) === columnIndex;
+  const direction = sameColumn && table.dataset.sortDirection === '1' ? -1 : 1;
+  table.dataset.sortColumn = String(columnIndex);
+  table.dataset.sortDirection = String(direction);
+  table.querySelectorAll(':scope > thead > tr > th').forEach(item => {
+    item.setAttribute('aria-sort', 'none');
+  });
+  header.setAttribute('aria-sort', direction === 1 ? 'ascending' : 'descending');
+  sortTableByColumn(table, columnIndex, direction);
+});
+
+document.addEventListener('keydown', event => {
+  if ((event.key === 'Enter' || event.key === ' ') &&
+      event.target.matches('table.data-table thead th[data-sort-column]')) {
+    event.preventDefault();
+    event.target.click();
+  }
+});
+
+document.addEventListener('DOMContentLoaded', () => initializeSortableTables());
+document.addEventListener('htmx:afterSwap', event => {
+  initializeSortableTables(event.detail.target);
+});

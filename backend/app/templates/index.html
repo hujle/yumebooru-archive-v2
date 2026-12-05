@@ -47,23 +47,25 @@
 
   <section class="card">
     <h2>Recent Changes</h2>
-    {% if recent_changes %}
-      <ul class="recent-list">
-        {% for entry in recent_changes %}
-          <li>
-            <div class="recent-entry-details">
-              <span class="badge {{ entry.display_action_class }}">{{ entry.display_action }}</span>
-              <strong>{{ entry.title }}</strong>
-              {% if entry.version_str %}v{{ entry.version_str }}{% endif %}
-              {% if entry.display_summary %}<span class="change-summary">{{ entry.display_summary }}</span>{% endif %}
-            </div>
-            <time class="entry-timestamp" datetime="{{ entry.created_at.isoformat() }}">
-              <span>{{ entry.created_at.strftime('%Y-%m-%d') }}</span>
-              <span>{{ entry.created_at.strftime('%H:%M UTC') }}</span>
-            </time>
-          </li>
-        {% endfor %}
-      </ul>
+    {% if recent_change_groups %}
+      {% for group in recent_change_groups %}
+        <h3 class="change-day-heading">{{ group.date.strftime('%Y-%m-%d') }}</h3>
+        <ul class="recent-list">
+          {% for entry in group.entries %}
+            <li>
+              <div class="recent-entry-details">
+                <span class="badge {{ entry.display_action_class }}">{{ entry.display_action }}</span>
+                <strong>{{ entry.title }}</strong>
+                {% if entry.version_str %}v{{ entry.version_str }}{% endif %}
+                {% if entry.display_summary %}<span class="change-summary">{{ entry.display_summary }}</span>{% endif %}
+              </div>
+              <time class="entry-timestamp" datetime="{{ entry.created_at.isoformat() }}">
+                <span>{{ entry.created_at.strftime('%H:%M UTC') }}</span>
+              </time>
+            </li>
+          {% endfor %}
+        </ul>
+      {% endfor %}
     {% else %}
       <p class="empty-state">No changes recorded yet.</p>
     {% endif %}

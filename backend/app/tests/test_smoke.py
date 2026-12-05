@@ -63,8 +63,13 @@ def test_index():
 
 
 def test_changelog_summaries_are_concise_and_distinguish_online_activity():
+    from datetime import datetime
+
     from app.models import ChangelogAction, ChangelogEntry
-    from app.services.changelog import prepare_changelog_entries
+    from app.services.changelog import (
+        group_changelog_entries,
+        prepare_changelog_entries,
+    )
 
     archive_edit = ChangelogEntry(
         action=ChangelogAction.UPDATED,
@@ -97,6 +102,16 @@ def test_changelog_summaries_are_concise_and_distinguish_online_activity():
     assert online_add.display_summary == "Made available for online play."
     assert combined_add.display_action == "Added"
     assert combined_add.display_summary == "Also made available for online play."
+
+    archive_edit.created_at = datetime(2026, 12, 4, 10, 0)
+    online_add.created_at = datetime(2026, 12, 4, 9, 0)
+    combined_add.created_at = datetime(2026, 12, 3, 10, 0)
+    groups = group_changelog_entries([archive_edit, online_add, combined_add])
+    assert [group["date"] for group in groups] == [
+        datetime(2026, 12, 4).date(),
+        datetime(2026, 12, 3).date(),
+    ]
+    assert [len(group["entries"]) for group in groups] == [2, 1]
 
 
 def test_static_assets_are_not_marked_no_store():
@@ -275,6 +290,33 @@ def test_online_version_selection_replaces_build_and_edit_can_disable(
         assert "Added version" not in changelog
         assert "Changes:" not in changelog
 
+        reordered = client.post(
+            f"/admin/games/{game_id}/versions/{version_ids[1]}/order",
+            data={"direction": "up", "csrf_token": csrf},
+            follow_redirects=False,
+        )
+        assert reordered.status_code == 303
+        with SessionLocal() as db:
+            ordered_versions = (
+                db.query(FangameVersion)
+                .filter_by(fangame_id=game_id)
+                .order_by(FangameVersion.display_order)
+                .all()
+            )
+            assert [version.id for version in ordered_versions] == [
+                version_ids[1],
+                version_ids[0],
+            ]
+        detail = client.get(f"/games/{game_id}").text
+        assert detail.index("0.2") < detail.index("0.1")
+        versions_page = client.get(f"/admin/games/{game_id}/versions").text
+        assert '<th class="col-order" data-sort-default>Order</th>' in versions_page
+        assert versions_page.index(
+            '<td class="col-order" data-sort-value="0">'
+        ) < versions_page.index(
+            '<td class="col-order" data-sort-value="1">'
+        )
+
         disabled = client.post(
             f"/admin/games/{game_id}/versions/{version_ids[1]}",
             data={
@@ -305,6 +347,66 @@ def test_online_version_selection_replaces_build_and_edit_can_disable(
             )
             assert db.query(OnlinePlayBuild).filter_by(fangame_id=game_id).count() == 0
         assert len(deploy_calls) == 2
+
+
+def test_spreadsheet_groups_games_and_expands_versions():
+    import uuid
+
+    from app.models import Fangame, FangameStatus, FangameVersion, SessionLocal, VersionStatus
+
+    title = f"Grouped Spreadsheet {uuid.uuid4().hex}"
+    with TestClient(app) as client:
+        with SessionLocal() as db:
+            game = Fangame(title=title, status=FangameStatus.MIXED)
+            db.add(game)
+            db.flush()
+            game.versions.extend(
+                [
+                    FangameVersion(
+                        version="1.0",
+                        language="English",
+                        status=VersionStatus.ARCHIVED,
+                        display_order=0,
+                    ),
+                    FangameVersion(
+                        version="Unknown Version with a deliberately long name",
+                        language="French",
+                        is_translation=True,
+                        status=VersionStatus.MISSING,
+                        display_order=1,
+                    ),
+                ]
+            )
+            db.commit()
+            game_id = game.id
+
+        response = client.get("/spreadsheet", params={"q": title})
+        assert response.status_code == 200
+        assert response.text.count(f'href="/games/{game_id}"') == 1
+        assert "data-toggle-versions" in response.text
+        assert response.text.index("data-toggle-versions") < response.text.index(
+            f'href="/games/{game_id}"'
+        )
+        assert response.text.index("data-toggle-versions") < response.text.index(
+            '<td class="cell-title col-title">'
+        )
+        assert response.text.count('data-version-row hidden') == 2
+        assert "1.0" in response.text
+        assert "Unknown Version with a deliberately long name" in response.text
+        assert '<span class="badge mixed">MIXED</span>' in response.text
+        assert "spreadsheet-versions-table" not in response.text
+        assert response.text.index('class="game-row') < response.text.index(
+            'class="version-row'
+        )
+
+        version_search = client.get(
+            "/spreadsheet",
+            params={"q": "Unknown Version with a deliberately long name"},
+        )
+        assert version_search.status_code == 200
+        assert title in version_search.text
+        assert version_search.text.count('data-version-row hidden') == 1
+        assert ">1.0</td>" not in version_search.text
 
 
 def test_submission_approval_can_build_online_version(monkeypatch, tmp_path):

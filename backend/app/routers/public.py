@@ -34,6 +34,7 @@ from app.models import (
 from app.schemas import SubmissionCreate
 from app.services.changelog import (
     build_summary,
+    group_changelog_entries,
     log_change,
     prepare_changelog_entries,
 )
@@ -118,6 +119,55 @@ def _spreadsheet_rows(games: list[Fangame]) -> list[dict]:
                 }
             )
     return rows
+
+
+def _spreadsheet_game_rows(
+    games: list[Fangame], q: str = "", missing_only: bool = False
+) -> list[dict]:
+    result = []
+    query = q.strip().casefold()
+    for game in games:
+        versions = [_row_for_version(game, version) for version in game.versions]
+        if missing_only:
+            versions = [row for row in versions if row["status"] == "MISSING"]
+            if not versions and game.versions:
+                continue
+            if not game.versions and game.status != FangameStatus.MISSING:
+                continue
+
+        game_fields = (
+            game.title,
+            game.alt_titles or "",
+            game.author or "",
+            game.engine or "",
+        )
+        game_matches = not query or any(
+            query in field.casefold() for field in game_fields
+        )
+        if query and not game_matches:
+            versions = [
+                row
+                for row in versions
+                if query in row["version"].casefold()
+                or query in row["language"].casefold()
+                or query in (row["engine"] or "").casefold()
+            ]
+            if not versions:
+                continue
+
+        result.append(
+            {
+                "game_id": game.id,
+                "title": game.title,
+                "alt_titles": game.alt_titles,
+                "author": game.author,
+                "engine": game.engine,
+                "release_year": game.release_year,
+                "status": game.status.value,
+                "versions": versions,
+            }
+        )
+    return result
 
 
 @router.get("/play", response_class=HTMLResponse)
@@ -241,6 +291,7 @@ def index(request: Request, db: Session = Depends(get_db_session)):
         .scalars()
         .all()
     )
+    recent_groups = group_changelog_entries(recent)
     return templates.TemplateResponse(
         "index.html",
         {
@@ -248,7 +299,7 @@ def index(request: Request, db: Session = Depends(get_db_session)):
             "title": settings.app_name,
             "metrics": metrics,
             "torrent": info,
-            "recent_changes": recent,
+            "recent_change_groups": recent_groups,
             "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
@@ -278,21 +329,7 @@ def spreadsheet_page(
     from app.main import templates
 
     games = db.execute(select(Fangame).order_by(Fangame.title)).unique().scalars().all()
-    rows = _spreadsheet_rows(games)
-    if q:
-        q_lower = q.lower()
-        rows = [
-            r
-            for r in rows
-            if q_lower in (r["title"] or "").lower()
-            or q_lower in (r["alt_titles"] or "").lower()
-            or q_lower in (r["author"] or "").lower()
-            or q_lower in (r["engine"] or "").lower()
-            or q_lower in (r["version"] or "").lower()
-            or q_lower in (r["language"] or "").lower()
-        ]
-    if missing_only:
-        rows = [r for r in rows if r["status"] == "MISSING"]
+    rows = _spreadsheet_game_rows(games, q=q, missing_only=missing_only)
     # When requested via HTMX, return only the partial table fragment so it can be
     # swapped into #spreadsheet-table without duplicating the whole page.
     if request.headers.get("HX-Request") == "true":
@@ -395,12 +432,13 @@ def changelog_page(
         .scalars()
         .all()
     )
+    entry_groups = group_changelog_entries(entries)
     return templates.TemplateResponse(
         "archive/changelog.html",
         {
             "request": request,
             "title": "Changelog",
-            "entries": entries,
+            "entry_groups": entry_groups,
             "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
