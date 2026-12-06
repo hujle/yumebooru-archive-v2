@@ -82,12 +82,14 @@ Users can be assigned individual flags:
 - `can_upload_files`
 - `can_regenerate_torrent`
 - `can_manage_users`
+- `can_access_archive_data`
 
 The seeded admin account has all permissions.
 
 ## Security Notes
 
 - All archive paths are validated with `realpath` prefix checks to prevent directory traversal.
+- The admin data browser is restricted to the `data/` directory, rejects symbolic links and path traversal, and does not overwrite existing files.
 - State-changing forms require a CSRF token (cookie-based).
 - Passwords are hashed with bcrypt.
 - Session cookies are `HttpOnly` and `SameSite=Lax` (secure in non-debug mode).

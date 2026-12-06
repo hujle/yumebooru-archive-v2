@@ -4,17 +4,31 @@
   <h1 class="page-title">Admin Dashboard</h1>
 
   <div class="actions dashboard-actions">
-    <a class="button" href="/admin/users">Manage Users</a>
-    <a class="button" href="/admin/games">Manage Games</a>
-    <a class="button" href="/admin/submissions">Submissions{% if pending_submissions %} ({{ pending_submissions }}){% endif %}</a>
-    <button class="button secondary" hx-post="/admin/regenerate-torrent" hx-target="#torrent-status">Regenerate Torrent</button>
+    {% if user.has_permission_name('can_manage_users') %}
+      <a class="button" href="/admin/users">Manage Users</a>
+    {% endif %}
+    {% if user.has_permission_name('can_add_entries') %}
+      <a class="button" href="/admin/games">Manage Games</a>
+    {% endif %}
+    {% if user.has_permission_name('can_review_contributions') %}
+      <a class="button" href="/admin/submissions">Submissions{% if pending_submissions %} ({{ pending_submissions }}){% endif %}</a>
+    {% endif %}
+    {% if user.has_permission_name('can_access_archive_data') %}
+      <a class="button" href="/admin/data">Browse Data Files</a>
+    {% endif %}
+    {% if user.has_permission_name('can_regenerate_torrent') %}
+      <button class="button secondary" hx-post="/admin/regenerate-torrent" hx-target="#torrent-status">Regenerate Torrent</button>
+    {% endif %}
   </div>
 
-  <div id="torrent-status" class="card">
-    <p class="page-subtitle">Click “Regenerate Torrent” to rebuild the master .torrent and magnet link after archive changes.</p>
-  </div>
+  {% if user.has_permission_name('can_regenerate_torrent') %}
+    <div id="torrent-status" class="card">
+      <p class="page-subtitle">Click “Regenerate Torrent” to rebuild the master .torrent and magnet link after archive changes.</p>
+    </div>
+  {% endif %}
 
-  <div class="metrics-grid">
+  {% if show_dashboard_metrics %}
+    <div class="metrics-grid">
     <div class="metric">
       <div class="value">{{ total_users }}</div>
       <div class="label">Users</div>
@@ -27,5 +41,6 @@
       <div class="value">{{ pending_submissions }}</div>
       <div class="label">Pending Submissions</div>
     </div>
-  </div>
+    </div>
+  {% endif %}
 {% endblock %}

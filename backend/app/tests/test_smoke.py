@@ -409,6 +409,148 @@ def test_spreadsheet_groups_games_and_expands_versions():
         assert ">1.0</td>" not in version_search.text
 
 
+def test_data_browser_permission_and_safe_file_operations(monkeypatch, tmp_path):
+    import uuid
+
+    import app.services.data_browser as data_browser
+    from app.auth import hash_password
+    from app.models import PERM_ACCESS_ARCHIVE_DATA, SessionLocal, User
+
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    (data_root / "archive").mkdir()
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (outside / "secret.txt").write_text("outside")
+    (data_root / "outside-link").symlink_to(outside, target_is_directory=True)
+    monkeypatch.setattr(data_browser, "DATA_ROOT", data_root)
+
+    suffix = uuid.uuid4().hex
+    denied_username = f"denied-{suffix}"
+    allowed_username = f"data-{suffix}"
+    with TestClient(app) as denied_client:
+        with SessionLocal() as db:
+            db.add(
+                User(
+                    username=denied_username,
+                    email=f"{denied_username}@example.test",
+                    password_hash=hash_password("test-password"),
+                    permissions=0,
+                )
+            )
+            db.commit()
+        csrf = _get_csrf(denied_client)
+        login = denied_client.post(
+            "/login",
+            data={
+                "username": denied_username,
+                "password": "test-password",
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert login.status_code == 303
+        assert denied_client.get("/admin/data").status_code == 403
+        assert denied_client.get("/admin/dashboard").status_code == 403
+
+    with TestClient(app) as client:
+        with SessionLocal() as db:
+            db.add(
+                User(
+                    username=allowed_username,
+                    email=f"{allowed_username}@example.test",
+                    password_hash=hash_password("test-password"),
+                    permissions=PERM_ACCESS_ARCHIVE_DATA,
+                )
+            )
+            db.commit()
+
+        csrf = _get_csrf(client)
+        login = client.post(
+            "/login",
+            data={
+                "username": allowed_username,
+                "password": "test-password",
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert login.status_code == 303
+
+        dashboard = client.get("/admin/dashboard")
+        assert dashboard.status_code == 200
+        assert "/admin/data" in dashboard.text
+        assert "/admin/games" not in dashboard.text
+
+        listing = client.get("/admin/data")
+        assert listing.status_code == 200
+        assert "archive" in listing.text
+        assert "outside-link" not in listing.text
+        assert client.get("/admin/data", params={"path": "../outside"}).status_code == 400
+        assert client.get("/admin/data", params={"path": "outside-link"}).status_code == 400
+
+        created = client.post(
+            "/admin/data/folders",
+            data={"name": "new folder", "path": "", "csrf_token": csrf},
+            follow_redirects=False,
+        )
+        assert created.status_code == 303
+        nested_listing = client.get("/admin/data", params={"path": "new folder"})
+        assert nested_listing.status_code == 200
+
+        uploaded = client.post(
+            "/admin/data/files",
+            data={"path": "new folder", "csrf_token": csrf},
+            files={"file": ("sample.txt", b"sample contents", "text/plain")},
+            follow_redirects=False,
+        )
+        assert uploaded.status_code == 303
+        uploaded_path = data_root / "new folder" / "sample.txt"
+        assert uploaded_path.read_bytes() == b"sample contents"
+
+        duplicate = client.post(
+            "/admin/data/files",
+            data={"path": "new folder", "csrf_token": csrf},
+            files={"file": ("sample.txt", b"replacement", "text/plain")},
+            follow_redirects=False,
+        )
+        assert duplicate.status_code == 303
+        assert uploaded_path.read_bytes() == b"sample contents"
+        duplicate_view = client.get(duplicate.headers["location"])
+        assert duplicate_view.status_code == 200
+        assert "already exists" in duplicate_view.text
+
+        removed = client.post(
+            "/admin/data/delete",
+            data={
+                "path": "new folder/sample.txt",
+                "current_path": "new folder",
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert removed.status_code == 303
+        assert not uploaded_path.exists()
+
+        nested_file = data_root / "new folder" / "nested.txt"
+        nested_file.write_text("remove recursively")
+        removed_folder = client.post(
+            "/admin/data/delete",
+            data={"path": "new folder", "current_path": "", "csrf_token": csrf},
+            follow_redirects=False,
+        )
+        assert removed_folder.status_code == 303
+        assert not (data_root / "new folder").exists()
+        assert not nested_file.exists()
+        root_delete = client.post(
+            "/admin/data/delete",
+            data={"path": "", "current_path": "", "csrf_token": csrf},
+            follow_redirects=False,
+        )
+        assert root_delete.status_code == 303
+        assert data_root.is_dir()
+
+
 def test_submission_approval_can_build_online_version(monkeypatch, tmp_path):
     import uuid
 

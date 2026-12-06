@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from app.models import (
     ALL_PERMISSIONS,
+    PERM_ACCESS_ARCHIVE_DATA,
     PERM_ADD_ENTRIES,
     PERM_DELETE_ENTRIES,
     PERM_EDIT_ENTRIES,
@@ -22,6 +23,7 @@ class Permission:
     UPLOAD_FILES = PERM_UPLOAD_FILES
     REGENERATE_TORRENT = PERM_REGENERATE_TORRENT
     MANAGE_USERS = PERM_MANAGE_USERS
+    ACCESS_ARCHIVE_DATA = PERM_ACCESS_ARCHIVE_DATA
 
 
 def permission_from_name(name: str) -> int:

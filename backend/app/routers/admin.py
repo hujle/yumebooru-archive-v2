@@ -12,8 +12,15 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.dependencies import PermissionChecker, csrf_guard, get_db_session
+from app.dependencies import (
+    PermissionChecker,
+    csrf_guard,
+    get_current_user_dep,
+    get_db_session,
+)
 from app.models import (
+    ALL_PERMISSIONS,
+    PERM_ACCESS_ARCHIVE_DATA,
     ChangelogAction,
     ChangelogEntry,
     Fangame,
@@ -54,6 +61,14 @@ from app.services.chunked_uploads import (
 )
 from app.services.filesystem import _safe_realpath, compute_checksums, is_path_within_archive
 from app.services.game_engines import add_game_engine, list_game_engines
+from app.services.data_browser import (
+    DataBrowserError,
+    create_data_folder,
+    delete_data_path,
+    list_data_directory,
+    relative_data_path,
+    save_data_file,
+)
 from app.services.metrics import refresh_archive_metrics
 from app.services.online_play_service import (
     OnlinePlayError,
@@ -411,9 +426,15 @@ def _migrate_game_files(db: Session, game: Fangame, old_title: str) -> list[str]
 def dashboard(
     request: Request,
     db: Session = Depends(get_db_session),
-    user: User = Depends(PermissionChecker(PERM_ADD_ENTRIES)),
+    user: User = Depends(get_current_user_dep),
 ):
     from app.main import templates
+
+    if not (
+        user.has_permission(PERM_ADD_ENTRIES)
+        or user.has_permission(PERM_ACCESS_ARCHIVE_DATA)
+    ):
+        raise HTTPException(status_code=403, detail="Insufficient permissions")
 
     total_users = db.execute(select(User)).unique().scalars().all().__len__()
     total_games = db.execute(select(Fangame)).unique().scalars().all().__len__()
@@ -429,9 +450,130 @@ def dashboard(
             "total_users": total_users,
             "total_games": total_games,
             "pending_submissions": total_subs,
+            "show_dashboard_metrics": user.has_permission(PERM_ADD_ENTRIES),
             "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
+
+
+def _data_browser_redirect(
+    path: str, message: str, *, error: bool = False
+) -> RedirectResponse:
+    if error:
+        try:
+            current, _ = list_data_directory(path)
+            path = relative_data_path(current)
+        except (DataBrowserError, OSError):
+            path = ""
+    query = f"path={quote(path, safe='/')}&{'error' if error else 'message'}={quote(message, safe='')}"
+    return RedirectResponse(
+        url=f"/admin/data?{query}",
+        status_code=status.HTTP_303_SEE_OTHER,
+    )
+
+
+@router.get("/data", response_class=HTMLResponse)
+def data_browser(
+    request: Request,
+    path: str = "",
+    message: str | None = None,
+    error: str | None = None,
+    user: User = Depends(PermissionChecker(PERM_ACCESS_ARCHIVE_DATA)),
+):
+    from app.main import templates
+
+    try:
+        current, entries = list_data_directory(path)
+    except DataBrowserError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except NotADirectoryError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+    relative = relative_data_path(current)
+    breadcrumbs = [{"name": "data", "path": ""}]
+    current_path = ""
+    for part in relative.split("/") if relative else []:
+        current_path = f"{current_path}/{part}".strip("/")
+        breadcrumbs.append({"name": part, "path": current_path})
+
+    return templates.TemplateResponse(
+        "admin/data_browser.html",
+        {
+            "request": request,
+            "user": user,
+            "title": "Data File Browser",
+            "current_path": relative,
+            "breadcrumbs": breadcrumbs,
+            "entries": entries,
+            "message": message,
+            "error": error,
+            "csrf_token": request.cookies.get("csrf_token", ""),
+        },
+    )
+
+
+@router.post("/data/folders")
+def data_browser_create_folder(
+    path: str = Form(""),
+    name: str = Form(...),
+    _csrf: None = Depends(csrf_guard),
+    user: User = Depends(PermissionChecker(PERM_ACCESS_ARCHIVE_DATA)),
+):
+    try:
+        create_data_folder(path, name)
+    except (DataBrowserError, FileExistsError, FileNotFoundError, NotADirectoryError) as exc:
+        return _data_browser_redirect(path, str(exc), error=True)
+    except OSError as exc:
+        return _data_browser_redirect(
+            path, f"Could not create folder: {exc.strerror or 'filesystem error'}", error=True
+        )
+    return _data_browser_redirect(path, f"Created folder '{name.strip()}'.")
+
+
+@router.post("/data/files")
+async def data_browser_upload_file(
+    path: str = Form(""),
+    file: UploadFile = File(...),
+    _csrf: None = Depends(csrf_guard),
+    user: User = Depends(PermissionChecker(PERM_ACCESS_ARCHIVE_DATA)),
+):
+    try:
+        await asyncio.to_thread(
+            save_data_file,
+            file.file,
+            path,
+            file.filename or "",
+            settings.max_upload_size_bytes,
+        )
+    except (DataBrowserError, FileExistsError, FileNotFoundError, NotADirectoryError) as exc:
+        return _data_browser_redirect(path, str(exc), error=True)
+    except OSError as exc:
+        return _data_browser_redirect(
+            path, f"Could not upload file: {exc.strerror or 'filesystem error'}", error=True
+        )
+    finally:
+        await file.close()
+    return _data_browser_redirect(path, f"Uploaded '{file.filename or 'file'}'.")
+
+
+@router.post("/data/delete")
+def data_browser_delete(
+    path: str = Form(""),
+    current_path: str = Form(""),
+    _csrf: None = Depends(csrf_guard),
+    user: User = Depends(PermissionChecker(PERM_ACCESS_ARCHIVE_DATA)),
+):
+    try:
+        delete_data_path(path)
+    except (DataBrowserError, FileNotFoundError, NotADirectoryError) as exc:
+        return _data_browser_redirect(current_path, str(exc), error=True)
+    except OSError as exc:
+        return _data_browser_redirect(
+            current_path, f"Could not remove item: {exc.strerror or 'filesystem error'}", error=True
+        )
+    return _data_browser_redirect(current_path, "Removed the selected item.")
 
 
 # -------------------------------
@@ -453,7 +595,7 @@ def users_list(
             "user": user,
             "title": "Manage Users",
             "users": users,
-            "permission_names": list(permissions_to_names(0xFF)),
+            "permission_names": list(permissions_to_names(ALL_PERMISSIONS)),
             "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
@@ -473,7 +615,7 @@ def user_new_form(
             "user": user,
             "title": "New User",
             "edit_user": None,
-            "permission_names": list(permissions_to_names(0xFF)),
+            "permission_names": list(permissions_to_names(ALL_PERMISSIONS)),
             "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
@@ -527,7 +669,7 @@ def user_edit_form(
             "user": user,
             "title": "Edit User",
             "edit_user": edit_user,
-            "permission_names": list(permissions_to_names(0xFF)),
+            "permission_names": list(permissions_to_names(ALL_PERMISSIONS)),
             "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )

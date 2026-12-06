@@ -1,0 +1,96 @@
+{% extends "base.html" %}
+
+{% block content %}
+  <h1 class="page-title">Data File Browser</h1>
+  <p class="page-subtitle">Manage files and folders inside the application's data directory.</p>
+
+  {% if error %}
+    <div class="alert error" role="alert">{{ error }}</div>
+  {% elif message %}
+    <div class="alert success" role="status">{{ message }}</div>
+  {% endif %}
+
+  <div class="card">
+    <nav class="data-breadcrumbs" aria-label="Data folder path">
+      {% for crumb in breadcrumbs %}
+        {% if not loop.first %}<span aria-hidden="true">/</span>{% endif %}
+        {% if loop.last %}
+          <strong aria-current="location">{{ crumb.name }}</strong>
+        {% else %}
+          <a href="/admin/data{% if crumb.path %}?path={{ crumb.path|urlencode }}{% endif %}">{{ crumb.name }}</a>
+        {% endif %}
+      {% endfor %}
+    </nav>
+  </div>
+
+  <div class="data-browser-forms">
+    <form method="post" action="/admin/data/folders" class="card form-stacked">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="path" value="{{ current_path }}">
+      <label for="new-folder-name">Create folder</label>
+      <div class="data-browser-inline-form">
+        <input id="new-folder-name" name="name" required maxlength="255" autocomplete="off">
+        <button class="button" type="submit">Create</button>
+      </div>
+    </form>
+
+    <form method="post" action="/admin/data/files" enctype="multipart/form-data" class="card form-stacked">
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="path" value="{{ current_path }}">
+      <label for="data-file">Upload file</label>
+      <div class="data-browser-inline-form">
+        <input id="data-file" name="file" type="file" required>
+        <button class="button" type="submit">Upload</button>
+      </div>
+      <small>Maximum size: {{ (config.max_upload_size_bytes / (1024 * 1024))|int }} MiB. Existing files are not overwritten.</small>
+    </form>
+  </div>
+
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th data-sort-default>Name</th>
+          <th>Type</th>
+          <th>Size</th>
+          <th>Last Modified</th>
+          <th>Actions</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for entry in entries %}
+          <tr>
+            <td>
+              {% if entry.is_dir %}
+                <a href="/admin/data?path={{ entry.path|urlencode }}">📁 {{ entry.name }}</a>
+              {% else %}
+                📄 {{ entry.name }}
+              {% endif %}
+            </td>
+            <td>{% if entry.is_dir %}Folder{% else %}File{% endif %}</td>
+            <td data-sort-value="{{ entry.size if entry.size is not none else 0 }}">
+              {% if entry.size is not none %}{{ entry.size|format_bytes }}{% else %}—{% endif %}
+            </td>
+            <td data-sort-value="{{ entry.modified }}">
+              <time datetime="{{ entry.modified_at.isoformat() }}">{{ entry.modified_at.strftime('%Y-%m-%d %H:%M UTC') }}</time>
+            </td>
+            <td>
+              <form method="post" action="/admin/data/delete" data-confirm="Remove {{ entry.name }}{% if entry.is_dir %} and everything inside it{% endif %}?">
+                <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+                <input type="hidden" name="path" value="{{ entry.path }}">
+                <input type="hidden" name="current_path" value="{{ current_path }}">
+                <button class="button small danger" type="submit">Remove</button>
+              </form>
+            </td>
+          </tr>
+        {% else %}
+          <tr><td colspan="5" class="empty-state">This folder is empty.</td></tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+
+  <div class="actions">
+    <a class="button secondary" href="/admin/dashboard">Back to Dashboard</a>
+  </div>
+{% endblock %}

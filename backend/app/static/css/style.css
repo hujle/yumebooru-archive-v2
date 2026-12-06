@@ -579,6 +579,27 @@ footer.site-footer .container { padding: 0; }
   padding: 0.5rem 0.65rem;
 }
 
+.data-breadcrumbs,
+.data-browser-inline-form {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  flex-wrap: wrap;
+}
+
+.data-breadcrumbs { overflow-wrap: anywhere; }
+.data-browser-forms {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr));
+  gap: 0.75rem;
+  margin-bottom: 1rem;
+}
+
+.data-browser-forms .card { margin: 0; }
+.data-browser-inline-form input { flex: 1 1 12rem; min-width: 0; }
+.data-browser-inline-form input[type="file"] { width: 100%; }
+.data-browser-forms small { color: var(--text-dim); }
+
 .magnet-box {
   background: var(--surface-2);
   border: 1px dashed var(--border);
