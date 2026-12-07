@@ -38,7 +38,7 @@ def build_canonical_directory(game_name: str, version: str, language: str | None
     """
     Return the canonical archive directory for a game version.
 
-    Original:   <archive_root>/<game>/Original/<version>/
+    Original:   <archive_root>/<game>/Original/<version>[/<language>]/
     Translation: <archive_root>/<game>/Translations/<version>/<language>/
     """
     safe_game = sanitize_name(game_name)
@@ -46,7 +46,10 @@ def build_canonical_directory(game_name: str, version: str, language: str | None
     if is_translation:
         safe_language = sanitize_name(language)
         return settings.archive_root_dir / safe_game / "Translations" / safe_version / safe_language
-    return settings.archive_root_dir / safe_game / "Original" / safe_version
+    directory = settings.archive_root_dir / safe_game / "Original" / safe_version
+    if language and language.strip():
+        directory /= sanitize_name(language)
+    return directory
 
 
 def _version_directory(version: "FangameVersion") -> Path | None:

@@ -656,6 +656,119 @@ def test_login_form():
         assert response.status_code == 200
 
 
+def test_login_requires_csrf_and_rejects_external_redirects():
+    from uuid import uuid4
+
+    from app.auth import hash_password
+    from app.models import SessionLocal, User
+
+    suffix = uuid4().hex
+    username = f"redirect-{suffix}"
+    with SessionLocal() as db:
+        db.add(
+            User(
+                username=username,
+                email=f"{username}@example.com",
+                password_hash=hash_password("test-password"),
+                is_active=True,
+                permissions=0,
+            )
+        )
+        db.commit()
+
+    with TestClient(app) as client:
+        csrfless_response = client.post(
+            "/login",
+            data={"username": username, "password": "test-password"},
+            follow_redirects=False,
+        )
+        assert csrfless_response.status_code == 403
+
+        csrf = _get_csrf(client)
+        for unsafe_next_url in (
+            "https://attacker.example/",
+            "//attacker.example/",
+            r"/\attacker.example/",
+        ):
+            external_redirect = client.post(
+                "/login",
+                data={
+                    "username": username,
+                    "password": "test-password",
+                    "next_url": unsafe_next_url,
+                    "csrf_token": csrf,
+                },
+                follow_redirects=False,
+            )
+            assert external_redirect.status_code == 303
+            assert external_redirect.headers["location"] == "/"
+
+        local_redirect = client.post(
+            "/login",
+            data={
+                "username": username,
+                "password": "test-password",
+                "next_url": "/archive",
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert local_redirect.status_code == 303
+        assert local_redirect.headers["location"] == "/archive"
+
+
+def test_forgot_password_does_not_disclose_reset_url_when_email_fails(monkeypatch):
+    from uuid import uuid4
+
+    from app.auth import hash_password
+    from app.models import SessionLocal, User
+
+    suffix = uuid4().hex
+    email = f"reset-{suffix}@example.com"
+    with SessionLocal() as db:
+        db.add(
+            User(
+                username=f"reset-{suffix}",
+                email=email,
+                password_hash=hash_password("old-password"),
+                is_active=True,
+                permissions=0,
+            )
+        )
+        db.commit()
+
+    sent_urls: list[str] = []
+
+    def failed_email_delivery(_email, _username, reset_url):
+        sent_urls.append(reset_url)
+        return False, f"SMTP unavailable: {reset_url}"
+
+    monkeypatch.setattr(
+        "app.routers.auth.send_password_reset_email",
+        failed_email_delivery,
+    )
+
+    with TestClient(app) as client:
+        csrf = _get_csrf(client)
+        existing_account_response = client.post(
+            "/forgot-password",
+            data={"email": email, "csrf_token": csrf},
+        )
+        unknown_account_response = client.post(
+            "/forgot-password",
+            data={"email": f"missing-{suffix}@example.com", "csrf_token": csrf},
+        )
+
+    assert existing_account_response.status_code == 200
+    assert "If the email exists, a reset link has been sent." in existing_account_response.text
+    assert sent_urls
+    assert sent_urls[0] not in existing_account_response.text
+    assert existing_account_response.text == unknown_account_response.text
+    with SessionLocal() as db:
+        user = db.query(User).filter_by(email=email).one()
+        assert user.reset_token is None
+
+
 def test_password_reset_link_accepts_database_datetime():
     from datetime import datetime, timedelta, timezone
     from uuid import uuid4
