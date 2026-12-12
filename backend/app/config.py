@@ -58,6 +58,17 @@ class Settings(BaseSettings):
     torrent_web_seeds: list[str] = Field(default_factory=list)
     public_base_url: str = "http://localhost:8000"
     enable_directory_browser: bool = True
+    # Re-hashing a multi-hundred-gigabyte archive takes hours, so the master
+    # torrent is NOT regenerated at startup by default. It is generated once
+    # (in a background thread) if missing, and refreshed manually from the
+    # admin UI afterwards. Set to true only if you want a full re-hash on
+    # every boot (e.g. a small archive during testing).
+    regenerate_torrent_on_startup: bool = False
+    # Hashing threads for master torrent generation. 0 = one per CPU core.
+    torrent_hash_threads: int = 0
+    # How long walked archive-size results are cached for read-only views
+    # (landing page / torrent status) before a fresh filesystem walk.
+    archive_size_cache_seconds: int = 300
 
     # Admin seed
     admin_username: str = "admin"

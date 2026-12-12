@@ -56,8 +56,16 @@ def regenerate_master_torrent() -> tuple[Path, str]:
         base = settings.public_base_url.rstrip("/")
         t.webseeds = [f"{base}/archive"]
 
-    t.generate(callback=lambda t, path, pieces, piece: None)
-    t.write(out_path, overwrite=True)
+    # Hashing a very large archive can take hours; run with the configured
+    # thread count (0 = one thread per CPU core) and never block request or
+    # startup handling on it (see app.main lifespan).
+    threads = settings.torrent_hash_threads or None
+    t.generate(threads=threads, callback=lambda t, path, pieces, piece: None)
+    # Write atomically: hash to a temp file first, then swap into place, so an
+    # interrupted/garbled run cannot destroy an existing valid .torrent.
+    tmp_path = out_path.with_name(out_path.name + ".tmp")
+    t.write(tmp_path, overwrite=True)
+    os.replace(tmp_path, out_path)
     magnet = str(t.magnet())
     return out_path, magnet
 

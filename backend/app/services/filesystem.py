@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import threading
+import time
 import os
 from pathlib import Path
 
@@ -86,7 +88,7 @@ def compute_checksums(file_path: Path) -> tuple[str | None, str | None]:
         return None, None
 
 
-def calculate_archive_total_size() -> tuple[int, int, int, float]:
+def _walk_archive_total_size() -> tuple[int, int, int, float]:
     total_bytes = 0
     total_files = 0
     total_dirs = 0
@@ -103,6 +105,47 @@ def calculate_archive_total_size() -> tuple[int, int, int, float]:
             except (OSError, FileNotFoundError):
                 continue
     return total_bytes, total_files, total_dirs, total_bytes / (1024**3)
+
+
+# Walking a multi-hundred-gigabyte archive takes minutes, so read-only views
+# (landing page, torrent status) reuse the last walk result for a short TTL
+# instead of re-walking on every request. Admin-triggered refreshes bypass
+# the cache via invalidate_archive_size_cache() + force=True.
+_size_cache: tuple[float, tuple[int, int, int, float]] | None = None
+_size_cache_lock = threading.Lock()
+
+
+def calculate_archive_total_size(
+    force: bool = False, cache_max_age_seconds: float | None = None
+) -> tuple[int, int, int, float]:
+    """Return (total_bytes, total_files, total_dirs, total_gb) for the archive.
+
+    Results are cached in-process for cache_max_age_seconds (defaults to
+    settings.archive_size_cache_seconds) unless force=True.
+    """
+    global _size_cache
+    if cache_max_age_seconds is None:
+        cache_max_age_seconds = settings.archive_size_cache_seconds
+    now = time.monotonic()
+    if not force and _size_cache is not None:
+        cached_at, cached_value = _size_cache
+        if now - cached_at < cache_max_age_seconds:
+            return cached_value
+    with _size_cache_lock:
+        # Re-check under the lock: another thread may have refreshed meanwhile.
+        if not force and _size_cache is not None:
+            cached_at, cached_value = _size_cache
+            if now - cached_at < cache_max_age_seconds:
+                return cached_value
+        value = _walk_archive_total_size()
+        _size_cache = (time.monotonic(), value)
+        return value
+
+
+def invalidate_archive_size_cache() -> None:
+    """Drop any cached archive-size walk result (e.g. after content changes)."""
+    global _size_cache
+    _size_cache = None
 
 
 def get_archive_file(relative: str) -> Path:
