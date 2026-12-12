@@ -1,0 +1,21 @@
+{% macro pagination(pager, prefix) %}
+  {% if pager and pager.pages > 1 %}
+  <nav class="pagination" aria-label="Pagination">
+    {% if pager.has_prev %}
+    <a href="{{ prefix }}page={{ pager.page - 1 }}" rel="prev" aria-label="Previous page">&lsaquo; Prev</a>
+    {% endif %}
+    {% for item in pager.window %}
+      {% if item is none %}
+    <span class="pagination-gap" aria-hidden="true">&hellip;</span>
+      {% elif item == pager.page %}
+    <span class="current" aria-current="page">{{ item }}</span>
+      {% else %}
+    <a href="{{ prefix }}page={{ item }}">{{ item }}</a>
+      {% endif %}
+    {% endfor %}
+    {% if pager.has_next %}
+    <a href="{{ prefix }}page={{ pager.page + 1 }}" rel="next" aria-label="Next page">Next &rsaquo;</a>
+    {% endif %}
+  </nav>
+  {% endif %}
+{% endmacro %}

@@ -20,6 +20,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.auth import get_current_user
+from app.pagination import DEFAULT_PAGE_SIZE, paginate, pagination_prefix
 from app.dependencies import get_db_session, get_optional_user
 from app.models import (
     ChangelogEntry,
@@ -216,6 +217,7 @@ def _spreadsheet_game_rows(
 def play_online_page(
     request: Request,
     q: str = "",
+    page: int = 1,
     db: Session = Depends(get_db_session),
 ):
     from app.main import templates
@@ -269,13 +271,16 @@ def play_online_page(
                 for field in ("title", "author", "version_label")
             )
         ]
+    page_rows, pager = paginate(rows, page, per_page=DEFAULT_PAGE_SIZE)
     return templates.TemplateResponse(
         "archive/play.html",
         {
             "request": request,
             "title": "Play Online",
-            "games": rows,
+            "games": page_rows,
             "q": q,
+            "pager": pager,
+            "page_url_prefix": pagination_prefix("/play", q=q),
         },
     )
 
@@ -366,11 +371,20 @@ def spreadsheet_page(
     db: Session = Depends(get_db_session),
     missing_only: bool = False,
     q: str = "",
+    page: int = 1,
 ):
     from app.main import templates
 
     games = db.execute(select(Fangame).order_by(Fangame.title)).unique().scalars().all()
     rows = _spreadsheet_game_rows(games, q=q, missing_only=missing_only)
+    page_rows, pager = paginate(rows, page, per_page=DEFAULT_PAGE_SIZE)
+    # Pagination links keep the active search/filter state but must drop any
+    # stale page parameter coming back in via the query string.
+    prefix = pagination_prefix(
+        "/spreadsheet",
+        q=q,
+        missing_only="1" if missing_only else "",
+    )
     # When requested via HTMX, return only the partial table fragment so it can be
     # swapped into #spreadsheet-table without duplicating the whole page.
     if request.headers.get("HX-Request") == "true":
@@ -378,9 +392,11 @@ def spreadsheet_page(
             "archive/_spreadsheet_table.html",
             {
                 "request": request,
-                "rows": rows,
+                "rows": page_rows,
                 "missing_only": missing_only,
                 "q": q,
+                "pager": pager,
+                "page_url_prefix": prefix,
             },
         )
     return templates.TemplateResponse(
@@ -388,9 +404,11 @@ def spreadsheet_page(
         {
             "request": request,
             "title": "Archive Spreadsheet",
-            "rows": rows,
+            "rows": page_rows,
             "missing_only": missing_only,
             "q": q,
+            "pager": pager,
+            "page_url_prefix": prefix,
         },
     )
 
@@ -462,6 +480,7 @@ def spreadsheet_csv(
 @router.get("/changelog", response_class=HTMLResponse)
 def changelog_page(
     request: Request,
+    page: int = 1,
     db: Session = Depends(get_db_session),
 ):
     from app.main import templates
@@ -473,12 +492,17 @@ def changelog_page(
         .all()
     )
     entry_groups = group_changelog_entries(entries)
+    # Group entries by day and paginate whole day groups so a single day is
+    # never split across pages.
+    page_groups, pager = paginate(entry_groups, page, per_page=DEFAULT_PAGE_SIZE)
     return templates.TemplateResponse(
         "archive/changelog.html",
         {
             "request": request,
             "title": "Changelog",
-            "entry_groups": entry_groups,
+            "entry_groups": page_groups,
+            "pager": pager,
+            "page_url_prefix": pagination_prefix("/changelog"),
         },
     )
 
@@ -525,7 +549,9 @@ def changelog_rss(db: Session = Depends(get_db_session)):
 
 
 @router.get("/contributors", response_class=HTMLResponse)
-def contributors_page(request: Request, db: Session = Depends(get_db_session)):
+def contributors_page(
+    request: Request, page: int = 1, db: Session = Depends(get_db_session)
+):
     from app.main import templates
 
     approved = (
@@ -551,12 +577,15 @@ def contributors_page(request: Request, db: Session = Depends(get_db_session)):
                 "date": sub.created_at,
             }
         )
+    page_rows, pager = paginate(contributor_rows, page, per_page=DEFAULT_PAGE_SIZE)
     return templates.TemplateResponse(
         "archive/contributors.html",
         {
             "request": request,
             "title": "Contributors",
-            "contributors": contributor_rows,
+            "contributors": page_rows,
+            "pager": pager,
+            "page_url_prefix": pagination_prefix("/contributors"),
         },
     )
 
@@ -565,6 +594,7 @@ def contributors_page(request: Request, db: Session = Depends(get_db_session)):
 def browse(
     request: Request,
     path: str = "",
+    page: int = 1,
     db: Session = Depends(get_db_session),
 ):
     from app.main import templates
@@ -585,6 +615,14 @@ def browse(
         except ValueError:
             parent_rel = ""
         parent = parent_rel
+    # Paginate directories first, then files, so folder links always come
+    # before file links across page boundaries.
+    ordered_entries = [("dir", entry) for entry in dirs] + [
+        ("file", entry) for entry in files
+    ]
+    page_entries, pager = paginate(ordered_entries, page, per_page=DEFAULT_PAGE_SIZE)
+    page_dirs = [entry for kind, entry in page_entries if kind == "dir"]
+    page_files = [entry for kind, entry in page_entries if kind == "file"]
     return templates.TemplateResponse(
         "archive/directory_browser.html",
         {
@@ -592,8 +630,10 @@ def browse(
             "title": "Browse Archive" + (f" / {path}" if path else ""),
             "path": path,
             "parent": parent,
-            "dirs": dirs,
-            "files": files,
+            "dirs": page_dirs,
+            "files": page_files,
+            "pager": pager,
+            "page_url_prefix": pagination_prefix("/browse", path=path),
         },
     )
 

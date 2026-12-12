@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_pagination.html" import pagination %}
 
 {% block content %}
   <h1 class="page-title">Browse Archive{% if path %}: {{ path }}{% endif %}</h1>
@@ -49,4 +50,6 @@
       <p class="empty-state">Click a file name to view checksums.</p>
     </div>
   </div>
+
+  {{ pagination(pager, page_url_prefix) }}
 {% endblock %}

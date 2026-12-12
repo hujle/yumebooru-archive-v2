@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_pagination.html" import pagination %}
 
 {% block content %}
   <h1 class="page-title">Changelog</h1>
@@ -30,4 +31,6 @@
   {% else %}
     <p class="empty-state">No changelog entries yet.</p>
   {% endif %}
+
+  {{ pagination(pager, page_url_prefix) }}
 {% endblock %}

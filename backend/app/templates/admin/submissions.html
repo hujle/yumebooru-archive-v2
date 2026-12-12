@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_pagination.html" import pagination %}
 
 {% block content %}
   <h1 class="page-title">Submissions</h1>
@@ -37,4 +38,6 @@
       </tbody>
     </table>
   </div>
+
+  {{ pagination(pager, page_url_prefix) }}
 {% endblock %}

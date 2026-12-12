@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.auth import destroy_user_sessions
+from app.pagination import DEFAULT_PAGE_SIZE, paginate, pagination_prefix
 from app.dependencies import (
     PermissionChecker,
     csrf_guard,
@@ -647,19 +648,23 @@ def data_browser_delete(
 @router.get("/users", response_class=HTMLResponse)
 def users_list(
     request: Request,
+    page: int = 1,
     db: Session = Depends(get_db_session),
     user: User = Depends(PermissionChecker(PERM_MANAGE_USERS)),
 ):
     from app.main import templates
 
     users = db.execute(select(User).order_by(User.username)).unique().scalars().all()
+    page_users, pager = paginate(users, page, per_page=DEFAULT_PAGE_SIZE)
     return templates.TemplateResponse(
         "admin/users.html",
         {
             "request": request,
             "user": user,
             "title": "Manage Users",
-            "users": users,
+            "users": page_users,
+            "pager": pager,
+            "page_url_prefix": pagination_prefix("/admin/users"),
             "permission_names": list(permissions_to_names(ALL_PERMISSIONS)),
         },
     )
@@ -828,19 +833,23 @@ def user_delete(
 @router.get("/games", response_class=HTMLResponse)
 def games_list(
     request: Request,
+    page: int = 1,
     db: Session = Depends(get_db_session),
     user: User = Depends(PermissionChecker(PERM_ADD_ENTRIES)),
 ):
     from app.main import templates
 
     games = db.execute(select(Fangame).order_by(Fangame.title)).unique().scalars().all()
+    page_games, pager = paginate(games, page, per_page=DEFAULT_PAGE_SIZE)
     return templates.TemplateResponse(
         "archive/games.html",
         {
             "request": request,
             "user": user,
             "title": "Manage Games",
-            "games": games,
+            "games": page_games,
+            "pager": pager,
+            "page_url_prefix": pagination_prefix("/admin/games"),
         },
     )
 
@@ -1034,12 +1043,20 @@ def game_delete(
 def versions_list(
     request: Request,
     game_id: int,
+    page: int = 1,
     db: Session = Depends(get_db_session),
     user: User = Depends(PermissionChecker(PERM_ADD_ENTRIES)),
 ):
     from app.main import templates
 
     game = _get_game_or_404(db, game_id)
+    versions = sorted(
+        game.versions,
+        key=lambda version: (version.display_order, version.id),
+    )
+    page_versions, pager = paginate(
+        versions, page, per_page=DEFAULT_PAGE_SIZE
+    )
     return templates.TemplateResponse(
         "archive/versions.html",
         {
@@ -1047,10 +1064,9 @@ def versions_list(
             "user": user,
             "title": f"Versions: {game.title}",
             "game": game,
-            "versions": sorted(
-                game.versions,
-                key=lambda version: (version.display_order, version.id),
-            ),
+            "versions": page_versions,
+            "pager": pager,
+            "page_url_prefix": pagination_prefix(f"/admin/games/{game_id}/versions"),
             "can_reorder_versions": user.has_permission(PERM_EDIT_ENTRIES),
             "online_play_error": request.query_params.get("online_play_error"),
         },
@@ -1350,6 +1366,7 @@ def version_delete(
 @router.get("/submissions", response_class=HTMLResponse)
 def submissions_list(
     request: Request,
+    page: int = 1,
     db: Session = Depends(get_db_session),
     user: User = Depends(PermissionChecker(PERM_REVIEW_CONTRIBUTIONS)),
 ):
@@ -1363,6 +1380,7 @@ def submissions_list(
         .scalars()
         .all()
     )
+    page_subs, pager = paginate(subs, page, per_page=DEFAULT_PAGE_SIZE)
     games = db.execute(select(Fangame).order_by(Fangame.title)).unique().scalars().all()
     return templates.TemplateResponse(
         "admin/submissions.html",
@@ -1370,7 +1388,9 @@ def submissions_list(
             "request": request,
             "user": user,
             "title": "Submissions",
-            "submissions": subs,
+            "submissions": page_subs,
+            "pager": pager,
+            "page_url_prefix": pagination_prefix("/admin/submissions"),
             "games": games,
         },
     )

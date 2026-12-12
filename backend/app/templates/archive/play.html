@@ -1,4 +1,5 @@
 {% extends "base.html" %}
+{% from "_pagination.html" import pagination %}
 
 {% block content %}
   <h1 class="page-title">Play Online</h1>
@@ -48,4 +49,6 @@
       {% if q %}No online games match “{{ q }}”.{% else %}No online-playable games are available yet.{% endif %}
     </div>
   {% endif %}
+
+  {{ pagination(pager, page_url_prefix) }}
 {% endblock %}

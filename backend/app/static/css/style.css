@@ -903,6 +903,13 @@ footer.site-footer .container { padding: 0; }
 .pagination a { background: var(--surface); color: var(--text); }
 .pagination a:hover { background: var(--surface-2); }
 .pagination span.current { background: var(--text); color: var(--bg); font-weight: 600; }
+.pagination .pagination-gap {
+  border: none;
+  background: transparent;
+  color: var(--text-muted);
+  min-width: 0;
+  padding: 0 0.15rem;
+}
 
 @media (max-width: 720px) {
   .container { padding: 0.75rem 0 2rem; }
