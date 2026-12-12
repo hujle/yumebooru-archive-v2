@@ -7,6 +7,12 @@
     <a class="button" href="/admin/users/new">New User</a>
   </div>
 
+  <form method="get" action="/admin/users" class="search-bar" role="search">
+    <input type="search" name="q" value="{{ q }}" placeholder="Search username or email…" aria-label="Search users">
+    <button class="button" type="submit">Search</button>
+    {% if q %}<a class="button secondary" href="/admin/users">Clear</a>{% endif %}
+  </form>
+
   <div class="table-wrap">
     <table class="data-table">
       <thead>

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import asynccontextmanager
+from urllib.parse import unquote_plus
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -434,6 +435,9 @@ def _jinja_format_bytes(n):
 
 templates.env.globals["now"] = lambda: datetime.now(timezone.utc)
 templates.env.filters["format_bytes"] = _jinja_format_bytes
+# Decodes query-string values (used by the pagination jump-to-page form, which
+# re-emits active filter params as plain hidden inputs).
+templates.env.filters["urldecode"] = unquote_plus
 
 
 app.mount(

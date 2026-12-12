@@ -63,6 +63,9 @@ def pagination_prefix(route: str, **params: object) -> str:
     Empty (None or "") params are skipped, so e.g.
     ``pagination_prefix("/spreadsheet", q="foo", missing_only="")`` returns
     ``"/spreadsheet?q=foo&"`` and page links add ``page=N`` to it.
+
+    The result always ends with ``?`` or ``&`` so callers can safely append
+    ``page=N`` without corrupting the last query parameter.
     """
     query = urlencode(
         {
@@ -71,4 +74,4 @@ def pagination_prefix(route: str, **params: object) -> str:
             if value is not None and value != ""
         }
     )
-    return f"{route}?{query}" if query else f"{route}?"
+    return f"{route}?{query}&" if query else f"{route}?"

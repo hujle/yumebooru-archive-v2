@@ -649,12 +649,21 @@ def data_browser_delete(
 def users_list(
     request: Request,
     page: int = 1,
+    q: str = "",
     db: Session = Depends(get_db_session),
     user: User = Depends(PermissionChecker(PERM_MANAGE_USERS)),
 ):
     from app.main import templates
 
     users = db.execute(select(User).order_by(User.username)).unique().scalars().all()
+    query = q.strip().casefold()
+    if query:
+        users = [
+            candidate
+            for candidate in users
+            if query in candidate.username.casefold()
+            or query in (candidate.email or "").casefold()
+        ]
     page_users, pager = paginate(users, page, per_page=DEFAULT_PAGE_SIZE)
     return templates.TemplateResponse(
         "admin/users.html",
@@ -664,7 +673,8 @@ def users_list(
             "title": "Manage Users",
             "users": page_users,
             "pager": pager,
-            "page_url_prefix": pagination_prefix("/admin/users"),
+            "q": q,
+            "page_url_prefix": pagination_prefix("/admin/users", q=q),
             "permission_names": list(permissions_to_names(ALL_PERMISSIONS)),
         },
     )
@@ -834,12 +844,23 @@ def user_delete(
 def games_list(
     request: Request,
     page: int = 1,
+    q: str = "",
     db: Session = Depends(get_db_session),
     user: User = Depends(PermissionChecker(PERM_ADD_ENTRIES)),
 ):
     from app.main import templates
 
     games = db.execute(select(Fangame).order_by(Fangame.title)).unique().scalars().all()
+    query = q.strip().casefold()
+    if query:
+        games = [
+            game
+            for game in games
+            if query in game.title.casefold()
+            or query in (game.alt_titles or "").casefold()
+            or query in (game.author or "").casefold()
+            or query in (game.engine or "").casefold()
+        ]
     page_games, pager = paginate(games, page, per_page=DEFAULT_PAGE_SIZE)
     return templates.TemplateResponse(
         "archive/games.html",
@@ -849,7 +870,8 @@ def games_list(
             "title": "Manage Games",
             "games": page_games,
             "pager": pager,
-            "page_url_prefix": pagination_prefix("/admin/games"),
+            "q": q,
+            "page_url_prefix": pagination_prefix("/admin/games", q=q),
         },
     )
 
@@ -1044,6 +1066,7 @@ def versions_list(
     request: Request,
     game_id: int,
     page: int = 1,
+    q: str = "",
     db: Session = Depends(get_db_session),
     user: User = Depends(PermissionChecker(PERM_ADD_ENTRIES)),
 ):
@@ -1054,6 +1077,16 @@ def versions_list(
         game.versions,
         key=lambda version: (version.display_order, version.id),
     )
+    query = q.strip().casefold()
+    if query:
+        versions = [
+            version
+            for version in versions
+            if query in (version.version or "").casefold()
+            or query in (version.language or "").casefold()
+            or query in (version.engine or game.engine or "").casefold()
+            or query in version.status.value.casefold()
+        ]
     page_versions, pager = paginate(
         versions, page, per_page=DEFAULT_PAGE_SIZE
     )
@@ -1066,7 +1099,10 @@ def versions_list(
             "game": game,
             "versions": page_versions,
             "pager": pager,
-            "page_url_prefix": pagination_prefix(f"/admin/games/{game_id}/versions"),
+            "q": q,
+            "page_url_prefix": pagination_prefix(
+                f"/admin/games/{game_id}/versions", q=q
+            ),
             "can_reorder_versions": user.has_permission(PERM_EDIT_ENTRIES),
             "online_play_error": request.query_params.get("online_play_error"),
         },
@@ -1367,6 +1403,7 @@ def version_delete(
 def submissions_list(
     request: Request,
     page: int = 1,
+    q: str = "",
     db: Session = Depends(get_db_session),
     user: User = Depends(PermissionChecker(PERM_REVIEW_CONTRIBUTIONS)),
 ):
@@ -1380,6 +1417,17 @@ def submissions_list(
         .scalars()
         .all()
     )
+    query = q.strip().casefold()
+    if query:
+        subs = [
+            sub
+            for sub in subs
+            if query in (sub.title or "").casefold()
+            or query in (sub.version or "").casefold()
+            or query in (sub.language or "").casefold()
+            or query in sub.kind.value.replace("_", " ").casefold()
+            or query in sub.status.value.casefold()
+        ]
     page_subs, pager = paginate(subs, page, per_page=DEFAULT_PAGE_SIZE)
     games = db.execute(select(Fangame).order_by(Fangame.title)).unique().scalars().all()
     return templates.TemplateResponse(
@@ -1390,7 +1438,8 @@ def submissions_list(
             "title": "Submissions",
             "submissions": page_subs,
             "pager": pager,
-            "page_url_prefix": pagination_prefix("/admin/submissions"),
+            "q": q,
+            "page_url_prefix": pagination_prefix("/admin/submissions", q=q),
             "games": games,
         },
     )

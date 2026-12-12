@@ -911,6 +911,35 @@ footer.site-footer .container { padding: 0; }
   padding: 0 0.15rem;
 }
 
+.pagination-jump {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  margin-left: 0.5rem;
+  font-size: 0.85rem;
+  color: var(--text-muted);
+}
+
+.pagination-jump label {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.pagination-jump input[type="number"] {
+  width: 4.5rem;
+  padding: 0.3rem 0.45rem;
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  color: var(--text);
+  font-size: 0.85rem;
+}
+
+.pagination-jump-total {
+  white-space: nowrap;
+}
+
 @media (max-width: 720px) {
   .container { padding: 0.75rem 0 2rem; }
   .entry-timestamp {
