@@ -35,37 +35,6 @@
     <form method="post" class="form-stacked">
       <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
 
-      <script>
-        document.addEventListener('DOMContentLoaded', function () {
-          const search = document.getElementById('fangame_search');
-          const hidden = document.getElementById('fangame_id');
-          if (!search || !hidden) return;
-          function resolveHiddenId() {
-            hidden.value = '';
-            const val = search.value.trim().toLowerCase();
-            if (!val) return;
-            const options = [...document.querySelectorAll('#games-list option')];
-            const selected = options.find(function (opt) {
-              return (opt.value || '').toLowerCase() === val;
-            });
-            if (selected) {
-              hidden.value = selected.getAttribute('data-id') || '';
-              return;
-            }
-            const matches = options.filter(function (opt) {
-              const title = (opt.getAttribute('data-title') || '').toLowerCase();
-              const alt = (opt.textContent || '').toLowerCase();
-              return title === val || alt.split(',').map(function (s) { return s.trim(); }).includes(val);
-            });
-            if (matches.length === 1) hidden.value = matches[0].getAttribute('data-id') || '';
-          }
-          search.addEventListener('input', resolveHiddenId);
-          search.addEventListener('change', resolveHiddenId);
-          // Pre-fill hidden id if search value matches a game title exactly on load.
-          resolveHiddenId();
-        });
-      </script>
-
       <label for="action">Decision</label>
       <select id="action" name="action" required>
         <option value="APPROVE">Approve & Merge</option>
@@ -100,7 +69,7 @@
 
       <p class="field-hint">
         On approval, any uploaded file will be moved to the canonical archive directory under
-        <code>{{ canonical_path_example.relative_to(settings.archive_root_dir).parent.as_posix() if canonical_path_example and canonical_path_example != settings.archive_root_dir else ('<game>/Original' if submission.kind.value != 'TRANSLATION' else '<game>/Translations/<version>') }}</code>.
+        <code>{{ canonical_path_hint }}</code>.
       </p>
 
       <label for="is_translation">Translation</label>
@@ -135,4 +104,5 @@
       </div>
     </form>
   </div>
+  <script src="/static/js/review_submission.js" defer></script>
 {% endblock %}

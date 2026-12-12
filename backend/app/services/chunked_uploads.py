@@ -91,6 +91,28 @@ def _remove_expired_sessions() -> None:
             shutil.rmtree(directory)
 
 
+def _total_pending_upload_bytes() -> int:
+    """Sum sizes of all in-progress (non-completed) upload sessions."""
+    root = _uploads_root()
+    if not root.is_dir():
+        return 0
+    total = 0
+    for directory in root.iterdir():
+        if (
+            not directory.is_symlink()
+            and directory.is_dir()
+            and _UPLOAD_ID_PATTERN.fullmatch(directory.name)
+        ):
+            try:
+                with (directory / "manifest.json").open(encoding="utf-8") as manifest_file:
+                    manifest = json.load(manifest_file)
+                if not manifest.get("complete"):
+                    total += int(manifest.get("size", 0))
+            except (OSError, ValueError, json.JSONDecodeError):
+                continue
+    return total
+
+
 def create_upload(filename: str, size: int) -> tuple[str, str, int]:
     if size <= 0:
         raise HTTPException(
@@ -109,6 +131,14 @@ def create_upload(filename: str, size: int) -> tuple[str, str, int]:
         )
 
     _remove_expired_sessions()
+    if settings.uploads_global_quota_bytes > 0:
+        pending = _total_pending_upload_bytes()
+        if pending + size > settings.uploads_global_quota_bytes:
+            raise HTTPException(
+                status_code=status.HTTP_507_INSUFFICIENT_STORAGE,
+                detail="Upload quota exceeded. Wait for other uploads to complete.",
+            )
+
     upload_id = secrets.token_hex(16)
     token = secrets.token_urlsafe(32)
     directory = _session_directory(upload_id)

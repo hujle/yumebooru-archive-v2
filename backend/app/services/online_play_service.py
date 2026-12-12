@@ -98,6 +98,33 @@ def _capitalize_directory_names(game_root: Path) -> None:
         dirs[:] = renamed_dirs
 
 
+def _copytree_with_limits(
+    src: Path, dst: Path, *, max_bytes: int, max_files: int
+) -> None:
+    """Copy a directory tree while enforcing total file count and byte caps."""
+    total_files = 0
+    total_bytes = 0
+    for current, dirs, files in os.walk(src, followlinks=False):
+        rel_root = Path(current).relative_to(src)
+        for dir_name in dirs:
+            (dst / rel_root / dir_name).mkdir(parents=True, exist_ok=True)
+        for file_name in files:
+            total_files += 1
+            if total_files > max_files:
+                raise OnlinePlayError(
+                    f"Archive contains more than {max_files:,} files."
+                )
+            src_file = Path(current) / file_name
+            file_size = src_file.stat().st_size
+            total_bytes += file_size
+            if total_bytes > max_bytes:
+                raise OnlinePlayError(
+                    f"Extracted contents exceed {max_bytes / (1024 ** 3):.1f} GiB."
+                )
+            dst_file = dst / rel_root / file_name
+            shutil.copy2(src_file, dst_file)
+
+
 def deploy_online_game(
     archive_path: Path | str,
     game_name: str,
@@ -147,10 +174,15 @@ def deploy_online_game(
                 check=True,
                 capture_output=True,
                 text=True,
+                timeout=settings.extraction_timeout_seconds,
             )
         except FileNotFoundError as exc:
             raise OnlinePlayError(
                 "The unar archive extractor is not installed on the server."
+            ) from exc
+        except subprocess.TimeoutExpired as exc:
+            raise OnlinePlayError(
+                "Archive extraction took too long and was aborted."
             ) from exc
         except subprocess.CalledProcessError as exc:
             output = (exc.stderr or exc.stdout or "").strip()
@@ -160,7 +192,11 @@ def deploy_online_game(
             ) from exc
 
         game_root = _find_game_root(extraction_dir)
-        shutil.copytree(game_root, staging_dir, dirs_exist_ok=True)
+        _copytree_with_limits(
+            game_root, staging_dir,
+            max_bytes=settings.max_extracted_bytes,
+            max_files=settings.max_extracted_files,
+        )
         _capitalize_directory_names(staging_dir)
         shutil.copy2(soundfont, staging_dir / "easyrpg.soundfont")
         try:

@@ -4,7 +4,9 @@ import csv
 import io
 import json
 import os
+import secrets
 import shutil
+import xml.sax.saxutils as xmlutils
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -12,6 +14,7 @@ from urllib.parse import quote
 import aiofiles
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile, status
 from fastapi.responses import FileResponse, HTMLResponse, PlainTextResponse, Response, StreamingResponse
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
@@ -70,6 +73,37 @@ def _format_bytes(n: int | None) -> str:
     return f"{n:.1f} PiB"
 
 
+# Files in the directory browser may be very large. Prefer the checksums already
+# stored on FangameVersion rows; otherwise refuse to hash files larger than this.
+_MAX_FILE_INFO_HASH_BYTES = 256 * 1024 * 1024  # 256 MiB
+
+
+def _version_checksums_for_path(
+    db: Session, target: Path
+) -> tuple[str | None, str | None] | None:
+    """Return stored (md5, sha256) if target matches a version's archived file."""
+    try:
+        rel = target.relative_to(settings.archive_root_dir).as_posix()
+    except ValueError:
+        return None
+    stmt = select(FangameVersion).where(
+        FangameVersion.file_path == rel,
+        FangameVersion.md5.is_not(None),
+        FangameVersion.sha256.is_not(None),
+    )
+    version = db.execute(stmt).scalar_one_or_none()
+    if version:
+        return version.md5, version.sha256
+    return None
+
+
+def _checksums_with_size_cap(target: Path) -> tuple[str | None, str | None]:
+    """Compute checksums only for files below the on-demand hashing cap."""
+    if target.stat().st_size > _MAX_FILE_INFO_HASH_BYTES:
+        return None, None
+    return compute_checksums(target)
+
+
 def _row_for_version(game: Fangame, version: FangameVersion) -> dict:
     download_link = None
     if version.file_path:
@@ -92,6 +126,14 @@ def _row_for_version(game: Fangame, version: FangameVersion) -> dict:
         "status": version.status.value,
         "download_link": download_link,
     }
+
+
+def _spreadsheet_cell(value: object) -> str:
+    """Return a CSV-safe string, prefixing formula-triggering characters with '."""
+    text = "" if value is None else str(value)
+    if text and text[0] in {"=", "+", "-", "@", "\t", "\r"}:
+        text = "'" + text
+    return text
 
 
 def _spreadsheet_rows(games: list[Fangame]) -> list[dict]:
@@ -178,7 +220,8 @@ def play_online_page(
 ):
     from app.main import templates
 
-    sync_existing_online_builds(db)
+    # Public catalog pages are read-only: do not run the sync that mutates DB
+    # state on every GET. Build rows from the existing OnlinePlayBuild rows.
     builds = (
         db.execute(select(OnlinePlayBuild).order_by(OnlinePlayBuild.folder_name))
         .scalars()
@@ -233,7 +276,6 @@ def play_online_page(
             "title": "Play Online",
             "games": rows,
             "q": q,
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -243,7 +285,8 @@ def play_online_game(
     game_name: str,
     db: Session = Depends(get_db_session),
 ):
-    sync_existing_online_builds(db)
+    # Do not sync/mutate the DB on a public play page; only verify the existing
+    # build row and on-disk folder.
     if sanitize_online_game_name(game_name) != game_name:
         raise HTTPException(status_code=404, detail="Online game not found")
     build = db.execute(
@@ -300,7 +343,6 @@ def index(request: Request, db: Session = Depends(get_db_session)):
             "metrics": metrics,
             "torrent": info,
             "recent_change_groups": recent_groups,
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -314,7 +356,6 @@ def about_page(request: Request):
         {
             "request": request,
             "title": "About",
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -350,7 +391,6 @@ def spreadsheet_page(
             "rows": rows,
             "missing_only": missing_only,
             "q": q,
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -398,18 +438,18 @@ def spreadsheet_csv(
     for r in rows:
         writer.writerow(
             [
-                r["title"],
-                r["alt_titles"],
-                r["author"],
-                r["engine"],
-                r["version"],
-                r["language"],
+                _spreadsheet_cell(r["title"]),
+                _spreadsheet_cell(r["alt_titles"]),
+                _spreadsheet_cell(r["author"]),
+                _spreadsheet_cell(r["engine"]),
+                _spreadsheet_cell(r["version"]),
+                _spreadsheet_cell(r["language"]),
                 "Yes" if r["is_translation"] else "No",
-                r["release_year"],
-                r["file_size"],
-                r["file_size_human"],
-                r["status"],
-                r["download_link"],
+                _spreadsheet_cell(r["release_year"]),
+                _spreadsheet_cell(r["file_size"]),
+                _spreadsheet_cell(r["file_size_human"]),
+                _spreadsheet_cell(r["status"]),
+                _spreadsheet_cell(r["download_link"]),
             ]
         )
     return Response(
@@ -439,7 +479,6 @@ def changelog_page(
             "request": request,
             "title": "Changelog",
             "entry_groups": entry_groups,
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -455,23 +494,29 @@ def changelog_rss(db: Session = Depends(get_db_session)):
     base = settings.public_base_url.rstrip("/")
     items = ""
     for e in entries:
-        title = f"{e.display_action}: {e.title}" + (f" v{e.version_str}" if e.version_str else "")
-        link = f"{base}/games/{e.fangame_id}" if e.fangame_id else base
-        pub = e.created_at.strftime("%a, %d %b %Y %H:%M:%S GMT") if e.created_at else ""
+        title = xmlutils.escape(
+            f"{e.display_action}: {e.title}" + (f" v{e.version_str}" if e.version_str else "")
+        )
+        link = xmlutils.escape(f"{base}/games/{e.fangame_id}" if e.fangame_id else base)
+        summary = xmlutils.escape(e.display_summary or "")
+        pub = xmlutils.escape(
+            e.created_at.strftime("%a, %d %b %Y %H:%M:%S GMT") if e.created_at else ""
+        )
+        guid = xmlutils.escape(f"{base}/changelog/{e.id}")
         items += f"""
         <item>
             <title>{title}</title>
             <link>{link}</link>
-            <description>{e.display_summary}</description>
+            <description>{summary}</description>
             <pubDate>{pub}</pubDate>
-            <guid>{base}/changelog/{e.id}</guid>
+            <guid>{guid}</guid>
         </item>
         """
     rss = f"""<?xml version="1.0" encoding="UTF-8"?>
 <rss version="2.0">
 <channel>
-    <title>{settings.app_name} Changelog</title>
-    <link>{base}/changelog</link>
+    <title>{xmlutils.escape(settings.app_name)} Changelog</title>
+    <link>{xmlutils.escape(f"{base}/changelog")}</link>
     <description>Latest changes in the archive</description>
     {items}
 </channel>
@@ -512,7 +557,6 @@ def contributors_page(request: Request, db: Session = Depends(get_db_session)):
             "request": request,
             "title": "Contributors",
             "contributors": contributor_rows,
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -550,7 +594,6 @@ def browse(
             "parent": parent,
             "dirs": dirs,
             "files": files,
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -569,13 +612,9 @@ def download_file(request: Request, filepath: str):
     media_type = "application/octet-stream"
 
     if range_header:
-        try:
-            unit, ranges = range_header.strip().split("=")
-            start_str, end_str = ranges.split("-")
-            start = int(start_str) if start_str else 0
-            end = int(end_str) if end_str else file_size - 1
-            if start >= file_size or end >= file_size or start > end:
-                raise ValueError
+        parsed = _parse_single_byte_range(range_header, file_size)
+        if parsed is not None:
+            start, end = parsed
             length = end - start + 1
 
             def _range_iter():
@@ -601,8 +640,6 @@ def download_file(request: Request, filepath: str):
                     "Content-Disposition": f'attachment; filename="{target.name}"',
                 },
             )
-        except Exception:
-            pass
 
     return FileResponse(
         target,
@@ -612,21 +649,61 @@ def download_file(request: Request, filepath: str):
     )
 
 
+def _parse_single_byte_range(range_header: str, file_size: int) -> tuple[int, int] | None:
+    """Parse a single-byte 'bytes=start-end' Range header.
+
+    Returns an inclusive (start, end) tuple or None when the header is
+    unsupported/malformed (multiple ranges, non-bytes unit, unsatisfiable).
+    """
+    try:
+        unit, _, spec = range_header.strip().partition("=")
+        if unit.lower() != "bytes" or "," in spec:
+            return None
+        start_str, sep, end_str = spec.partition("-")
+        if not sep:
+            return None
+        start = int(start_str) if start_str else 0
+        end = int(end_str) if end_str else file_size - 1
+        # Suffix ranges ("bytes=-500") mean the last N bytes.
+        if not start_str and end_str:
+            start = max(0, file_size - int(end_str))
+            end = file_size - 1
+        end = min(end, file_size - 1)
+        if file_size <= 0 or start < 0 or start >= file_size or start > end:
+            return None
+        return start, end
+    except (ValueError, TypeError):
+        return None
+
+
 @router.get("/file-info")
-def file_info(request: Request, path: str):
+def file_info(
+    request: Request,
+    path: str,
+    db: Session = Depends(get_db_session),
+):
+    import html
     from fastapi.responses import HTMLResponse
 
     target = sanitize_archive_path(path)
     if not target or not target.exists() or not target.is_file():
         raise HTTPException(status_code=404, detail="File not found")
-    md5, sha256 = compute_checksums(target)
+
+    # Avoid hashing arbitrarily large files on every request. Use stored
+    # checksums when the path matches a known version row, otherwise cap the
+    # size we are willing to hash on-the-fly.
+    md5, sha256 = _version_checksums_for_path(db, target) or _checksums_with_size_cap(target)
     size = _format_bytes(target.stat().st_size)
+    display_path = html.escape(target.relative_to(settings.archive_root_dir).as_posix())
+    display_size = html.escape(size)
+    display_md5 = html.escape(md5 or "—")
+    display_sha256 = html.escape(sha256 or "—")
     html = f"""
     <div class="file-info-body">
-      <p><strong>Path:</strong> {path}</p>
-      <p><strong>Size:</strong> {size}</p>
-      <p><strong>MD5:</strong> {md5 or '—'}</p>
-      <p><strong>SHA256:</strong> {sha256 or '—'}</p>
+      <p><strong>Path:</strong> {display_path}</p>
+      <p><strong>Size:</strong> {display_size}</p>
+      <p><strong>MD5:</strong> {display_md5}</p>
+      <p><strong>SHA256:</strong> {display_sha256}</p>
     </div>
     """
     return HTMLResponse(content=html)
@@ -634,9 +711,18 @@ def file_info(request: Request, path: str):
 
 @router.get("/torrents/yume_nikki_fangames_archive.torrent")
 def master_torrent_download():
+    """Serve the pre-generated master torrent file.
+
+    Regeneration is intentionally not performed inside the request because
+    hashing the entire archive can be very expensive. Use the admin
+    "Regenerate torrent" action or the application lifespan to create it.
+    """
     path = master_torrent_path()
     if not path.exists():
-        regenerate_master_torrent()
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Master torrent is not ready yet. Please try again later.",
+        )
     return FileResponse(path, media_type="application/x-bittorrent", filename=path.name)
 
 
@@ -657,7 +743,6 @@ def submit_page(
             "engines": db.execute(
                 select(GameEngine.name).order_by(GameEngine.name)
             ).scalars().all(),
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -685,7 +770,60 @@ async def submit(
 ):
     from app.main import templates
 
+    from app.auth import client_ip, rate_limit_hit
     from app.services.storage import sanitize_name
+
+    ip = client_ip(request)
+    if not rate_limit_hit(
+        f"submission:{ip}",
+        settings.submission_rate_limit,
+        settings.submission_rate_window_seconds,
+    ):
+        return templates.TemplateResponse(
+            request,
+            "archive/submit.html",
+            {
+                "title": "Submit a Fangame",
+                "error": "Too many submissions. Please try again later.",
+                "success": None,
+                "engines": db.execute(
+                    select(GameEngine.name).order_by(GameEngine.name)
+                ).scalars().all(),
+            },
+        )
+
+    # Validate kind and URLs before touching any uploaded file so a bad request
+    # cannot leave orphan files on disk.
+    try:
+        SubmissionCreate.model_validate(
+            {
+                "kind": kind,
+                "title": title,
+                "engine": engine,
+                "version": version,
+                "language": language,
+                "author": author,
+                "description": description,
+                "source_url": source_url,
+                "external_url": external_url,
+                "contributor_name": contributor_name,
+                "contributor_contact": contributor_contact,
+                "anonymous": anonymous,
+            }
+        )
+    except ValidationError as exc:
+        return templates.TemplateResponse(
+            request,
+            "archive/submit.html",
+            {
+                "title": "Submit a Fangame",
+                "error": _format_validation_errors(exc),
+                "success": None,
+                "engines": db.execute(
+                    select(GameEngine.name).order_by(GameEngine.name)
+                ).scalars().all(),
+            },
+        )
 
     chunked_upload = get_completed_upload(chunked_upload_id, chunked_upload_token)
     if chunked_upload and file and file.filename:
@@ -695,51 +833,57 @@ async def submit(
 
     settings.uploads_tmp_dir.mkdir(parents=True, exist_ok=True)
     saved_path: str | None = None
-    if chunked_upload:
-        safe_name = sanitize_name(chunked_upload.filename)
-        dest = settings.uploads_tmp_dir / f"{now_utc().timestamp()}_{safe_name}"
-        shutil.move(str(chunked_upload.path), str(dest))
-        saved_path = str(dest)
-    elif file and file.filename:
-        size = 0
-        safe_name = sanitize_name(file.filename)
-        dest = settings.uploads_tmp_dir / f"{now_utc().timestamp()}_{safe_name}"
-        async with aiofiles.open(dest, "wb") as out:
-            while True:
-                chunk = await file.read(1024 * 1024)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > settings.max_upload_size_bytes:
-                    dest.unlink(missing_ok=True)
-                    raise HTTPException(status_code=413, detail="Upload too large")
-                await out.write(chunk)
-        saved_path = str(dest)
+    try:
+        if chunked_upload:
+            safe_name = sanitize_name(chunked_upload.filename)
+            # Random prefix avoids same-second filename collisions between submissions.
+            dest = settings.uploads_tmp_dir / f"{secrets.token_hex(8)}_{safe_name}"
+            shutil.move(str(chunked_upload.path), str(dest))
+            saved_path = str(dest)
+        elif file and file.filename:
+            size = 0
+            safe_name = sanitize_name(file.filename)
+            dest = settings.uploads_tmp_dir / f"{secrets.token_hex(8)}_{safe_name}"
+            async with aiofiles.open(dest, "wb") as out:
+                while True:
+                    chunk = await file.read(1024 * 1024)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > settings.max_upload_size_bytes:
+                        dest.unlink(missing_ok=True)
+                        raise HTTPException(status_code=413, detail="Upload too large")
+                    await out.write(chunk)
+            saved_path = str(dest)
 
-    ip = request.client.host if request.client else None
-    current_user = get_current_user(request, db)
-    sub = Submission(
-        kind=kind,
-        title=title,
-        engine=(engine or "").strip() or None,
-        version=version,
-        language=language,
-        author=author,
-        description=description,
-        source_url=source_url,
-        file_path=saved_path,
-        external_url=external_url,
-        contributor_name=contributor_name,
-        contributor_contact=contributor_contact,
-        anonymous=anonymous,
-        ip_address=ip,
-        user_id=current_user.id if current_user else None,
-        status=SubmissionStatus.PENDING,
-    )
-    db.add(sub)
-    db.commit()
-    if chunked_upload:
-        discard_upload(chunked_upload.upload_id)
+        current_user = get_current_user(request, db)
+        sub = Submission(
+            kind=kind,
+            title=title,
+            engine=(engine or "").strip() or None,
+            version=version,
+            language=language,
+            author=author,
+            description=description,
+            source_url=source_url,
+            file_path=saved_path,
+            external_url=external_url,
+            contributor_name=contributor_name,
+            contributor_contact=contributor_contact,
+            anonymous=anonymous,
+            ip_address=ip,
+            user_id=current_user.id if current_user else None,
+            status=SubmissionStatus.PENDING,
+        )
+        db.add(sub)
+        db.commit()
+        if chunked_upload:
+            discard_upload(chunked_upload.upload_id)
+    except Exception:
+        # Do not leave orphaned temp files if any step fails.
+        if saved_path:
+            Path(saved_path).unlink(missing_ok=True)
+        raise
 
     # Notify admin(s) if SMTP configured
     admin_emails = [u.email for u in db.execute(select(User)).unique().scalars().all() if u.is_superadmin]
@@ -763,8 +907,14 @@ async def submit(
             "engines": db.execute(
                 select(GameEngine.name).order_by(GameEngine.name)
             ).scalars().all(),
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
+    )
+
+
+def _format_validation_errors(exc: ValidationError) -> str:
+    return "; ".join(
+        f"{'.'.join(str(loc) for loc in err.get('loc', []))}: {err.get('msg', 'invalid')}"
+        for err in exc.errors()
     )
 
 
@@ -785,7 +935,6 @@ def game_detail(
             "request": request,
             "title": game.title,
             "game": game,
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -795,18 +944,26 @@ from app.models import ArchiveMetric
 
 
 def get_archive_metrics(db: Session) -> dict:
+    """Return the most recently cached metrics without recomputing them.
+
+    Heavy recalculation is performed only after admin write operations via
+    refresh_archive_metrics(). This keeps the public home page fast and avoids
+    committing to the DB on every GET.
+    """
     metric = db.get(ArchiveMetric, 1)
-    games = db.execute(select(Fangame)).unique().scalars().all()
-    total_versions = sum(len(g.versions) for g in games)
-    info = get_master_torrent_info()
     if not metric:
-        metric = ArchiveMetric(id=1)
-        db.add(metric)
-    metric.total_size_bytes = info["total_size_bytes"]
-    metric.total_games = len(games)
-    metric.total_versions = total_versions
-    metric.last_updated_at = now_utc()
-    db.commit()
+        # If no row exists yet (e.g., before first admin write), return zeros
+        # rather than walking the whole archive inside the request.
+        return {
+            "total_size_bytes": 0,
+            "total_size_gb": 0.0,
+            "total_games": 0,
+            "total_versions": 0,
+            "last_updated_at": None,
+            "master_torrent_url": None,
+            "master_magnet_uri": None,
+        }
+    info = get_master_torrent_info()
     return {
         "total_size_bytes": metric.total_size_bytes,
         "total_size_gb": round(metric.total_size_bytes / (1024 ** 3), 3),

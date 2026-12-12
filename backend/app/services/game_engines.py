@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.models import GameEngine
@@ -15,10 +16,23 @@ def add_game_engine(db: Session, name: str | None) -> str | None:
     if not normalized_name:
         return None
 
-    existing_engines = db.execute(select(GameEngine)).scalars().all()
-    for existing in existing_engines:
-        if existing.name.casefold() == normalized_name.casefold():
-            return existing.name
+    # Case-insensitive lookup first.
+    existing = db.execute(
+        select(GameEngine).where(GameEngine.name.ilike(normalized_name))
+    ).scalar_one_or_none()
+    if existing:
+        return existing.name
 
     db.add(GameEngine(name=normalized_name))
+    try:
+        db.flush()
+    except IntegrityError:
+        # Another concurrent request created the same engine; pick the winner.
+        db.rollback()
+        existing = db.execute(
+            select(GameEngine).where(GameEngine.name.ilike(normalized_name))
+        ).scalar_one_or_none()
+        if existing:
+            return existing.name
+        raise
     return normalized_name

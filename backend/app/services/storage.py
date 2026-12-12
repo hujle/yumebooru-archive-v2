@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import re
+import secrets
 import shutil
 from pathlib import Path
 from typing import BinaryIO
@@ -52,12 +53,27 @@ def build_canonical_directory(game_name: str, version: str, language: str | None
     return directory
 
 
+def title_collision_exists(db, game_id: int, title: str) -> bool:
+    """True if another game already uses the same sanitized directory name."""
+    from app.models import Fangame
+
+    new_slug = sanitize_name(title).casefold()
+    return any(
+        other.id != game_id and sanitize_name(other.title).casefold() == new_slug
+        for other in db.execute(select(Fangame)).scalars().all()
+    )
+
+
 def _version_directory(version: "FangameVersion") -> Path | None:
     """Return the resolved canonical directory for an existing version row, if known."""
     if not version.file_path:
         return None
     # file_path may be a relative file path; derive its directory.
-    rel_dir = Path(version.file_path).parent
+    rel_path = Path(version.file_path)
+    # Guard against pathological file paths with no directory component.
+    if len(rel_path.parts) < 2:
+        return None
+    rel_dir = rel_path.parent
     target = _safe_realpath(settings.archive_root_dir / rel_dir)
     if not is_path_within_archive(target):
         return None
@@ -78,12 +94,14 @@ def _ensure_dir(path: Path) -> None:
 
 
 def _clear_directory_contents(directory: Path) -> None:
-    """Remove all files inside a directory, leaving the directory itself."""
+    """Remove only the files inside a directory, leaving subdirectories alone.
+
+    This prevents a language-less version upload from wiping the language
+    edition subdirectories that share the same parent version folder.
+    """
     for item in directory.iterdir():
         if item.is_file():
             item.unlink()
-        elif item.is_dir():
-            shutil.rmtree(item)
 
 
 def save_upload(
@@ -118,8 +136,12 @@ def _save_upload_stream(
     """
     Stream a file into the canonical archive directory for the version.
     Computes and sets file_size, md5, sha256 on the version row.
+
+    The file is written to a temporary name and atomically renamed into place
+    so a failed upload cannot leave the archive without a valid file.
     """
     import hashlib
+    import os
 
     directory = build_canonical_directory(game.title, version.version, version.language, version.is_translation)
     _ensure_dir(directory)
@@ -128,23 +150,28 @@ def _save_upload_stream(
 
     safe_filename = _pick_filename(filename, version)
     dest = directory / safe_filename
+    temp_dest = directory / f".{safe_filename}.tmp.{secrets.token_hex(8)}"
 
     size = 0
     md5 = hashlib.md5()
     sha256 = hashlib.sha256()
 
-    with dest.open("wb") as out:
-        while True:
-            chunk = source.read(1024 * 1024)
-            if not chunk:
-                break
-            size += len(chunk)
-            if size > settings.max_upload_size_bytes:
-                dest.unlink(missing_ok=True)
-                raise ValueError(f"Upload exceeds max size of {settings.max_upload_size_bytes} bytes")
-            md5.update(chunk)
-            sha256.update(chunk)
-            out.write(chunk)
+    try:
+        with temp_dest.open("wb") as out:
+            while True:
+                chunk = source.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > settings.max_upload_size_bytes:
+                    raise ValueError(f"Upload exceeds max size of {settings.max_upload_size_bytes} bytes")
+                md5.update(chunk)
+                sha256.update(chunk)
+                out.write(chunk)
+        os.replace(temp_dest, dest)
+    except Exception:
+        temp_dest.unlink(missing_ok=True)
+        raise
 
     version.file_size = size
     version.md5 = md5.hexdigest()
@@ -245,7 +272,13 @@ def refresh_file_metadata(version: "FangameVersion") -> None:
 def remove_version_files(version: "FangameVersion") -> None:
     """Delete a version's canonical directory and prune empty parents."""
     directory = _version_directory(version)
+    archive_root = _safe_realpath(settings.archive_root_dir)
     if directory and directory.exists():
+        # Guard against deleting the archive root if file_path has no directory.
+        if directory.resolve() == archive_root:
+            raise ValueError("Refusing to remove the archive root directory")
+        if not is_path_within_archive(directory):
+            raise ValueError("Version directory is outside the archive")
         shutil.rmtree(directory)
         _prune_empty_parents(directory)
     version.file_path = None

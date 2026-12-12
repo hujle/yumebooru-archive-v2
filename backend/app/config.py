@@ -78,6 +78,27 @@ class Settings(BaseSettings):
     session_max_age_days: int = 7
     password_reset_token_ttl_hours: int = 24
 
+    # Uploads / rate limiting / extraction limits
+    max_extracted_bytes: int = 4 * 1024 * 1024 * 1024  # 4 GiB decompressed cap
+    max_extracted_files: int = 20_000
+    extraction_timeout_seconds: int = 300
+    max_concurrent_uploads: int = 20
+    uploads_global_quota_bytes: int = 8 * 1024 * 1024 * 1024  # 8 GiB across all pending uploads
+    login_rate_limit: int = 10
+    login_rate_window_seconds: int = 300
+    forgot_password_rate_limit: int = 5
+    forgot_password_rate_window_seconds: int = 900
+    submission_rate_limit: int = 10
+    submission_rate_window_seconds: int = 3600
+    # Per-IP limit for starting chunked upload sessions (anonymous endpoint).
+    upload_start_rate_limit: int = 20
+    upload_start_rate_window_seconds: int = 3600
+    # Set to true only when running behind a trusted reverse proxy (nginx, Cloudflare).
+    trust_proxy_headers: bool = False
+    # Comma-separated origins allowed to make credentialed cross-origin requests.
+    # Empty (the default) disables CORS entirely; same-origin forms are unaffected.
+    cors_allowed_origins: str = ""
+
     @property
     def resolved_database_url(self) -> str:
         url = self.database_url
@@ -97,3 +118,78 @@ class Settings(BaseSettings):
 
 
 settings = Settings()
+
+
+# Known placeholder/weak values that must never be used in a real deployment.
+_PLACEHOLDER_SECRET_KEYS = frozenset(
+    {
+        "change-me-in-production-32-char-min",
+        "change-me",
+        "changeme",
+        "change-me-to-a-random-string",
+        "secret",
+        "your-secret-key",
+        "your-secret-key-here",
+        "placeholder",
+        "insecure",
+        "dev",
+        "development",
+        "test",
+    }
+)
+_WEAK_ADMIN_PASSWORDS = frozenset(
+    {
+        "change-this-strong-admin-password",
+        "admin",
+        "password",
+        "password123",
+        "admin123",
+        "letmein",
+        "changeme",
+        "secret",
+        "root",
+        "toor",
+    }
+)
+_MIN_SECRET_KEY_LENGTH = 32
+_MIN_ADMIN_PASSWORD_LENGTH = 12
+# bcrypt silently ignores password bytes past the 72nd; keep seeds within that limit.
+_MAX_ADMIN_PASSWORD_BYTES = 72
+
+
+def collect_insecure_settings() -> list[str]:
+    """Return human-readable problems with security-sensitive settings.
+
+    Used at startup so the server refuses to run with placeholder or weak
+    SECRET_KEY / ADMIN_PASSWORD values instead of silently accepting them.
+    """
+    problems: list[str] = []
+
+    secret_key = (settings.secret_key or "").strip()
+    if not secret_key:
+        problems.append("SECRET_KEY is empty.")
+    else:
+        if secret_key.lower() in _PLACEHOLDER_SECRET_KEYS:
+            problems.append("SECRET_KEY is a known placeholder value.")
+        if len(secret_key) < _MIN_SECRET_KEY_LENGTH:
+            problems.append(
+                f"SECRET_KEY is shorter than {_MIN_SECRET_KEY_LENGTH} characters."
+            )
+
+    admin_password = (settings.admin_password or "").strip()
+    if not admin_password:
+        problems.append("ADMIN_PASSWORD is empty.")
+    else:
+        if admin_password.lower() in _WEAK_ADMIN_PASSWORDS:
+            problems.append("ADMIN_PASSWORD is a known placeholder/weak value.")
+        if len(admin_password) < _MIN_ADMIN_PASSWORD_LENGTH:
+            problems.append(
+                f"ADMIN_PASSWORD is shorter than {_MIN_ADMIN_PASSWORD_LENGTH} characters."
+            )
+        if len(admin_password.encode("utf-8")) > _MAX_ADMIN_PASSWORD_BYTES:
+            problems.append(
+                f"ADMIN_PASSWORD is longer than {_MAX_ADMIN_PASSWORD_BYTES} bytes "
+                "(bcrypt ignores bytes past the 72nd)."
+            )
+
+    return problems

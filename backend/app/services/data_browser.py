@@ -7,7 +7,10 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
-DATA_ROOT = Path(__file__).resolve().parents[3] / "data"
+# The data browser is intentionally scoped to a dedicated admin-upload folder
+# so that users with can_access_archive_data cannot reach db.sqlite, the archive
+# root, online-play assets, or torrent files.
+DATA_ROOT = Path(__file__).resolve().parents[3] / "data" / "admin_files"
 
 
 class DataBrowserError(ValueError):
@@ -17,7 +20,9 @@ class DataBrowserError(ValueError):
 def _data_root() -> Path:
     if DATA_ROOT.is_symlink():
         raise DataBrowserError("The configured data directory cannot be a symbolic link.")
-    return DATA_ROOT.resolve()
+    root = DATA_ROOT.resolve()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
 
 
 def _validate_component(name: str) -> str:

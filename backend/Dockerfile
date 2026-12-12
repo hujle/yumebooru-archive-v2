@@ -12,10 +12,20 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     unar \
     && rm -rf /var/lib/apt/lists/*
 
+# Create a non-root user for running the app and processing untrusted archives.
+RUN groupadd -r yume && useradd -r -g yume -d /app -s /sbin/nologin yume
+
 COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY . /app
+COPY --chown=yume:yume . /app
+
+# Ensure required data subdirectories are writable by the runtime user.
+RUN mkdir -p /app/data /app/data/archive /app/data/play /app/data/torrents \
+    /app/data/uploads_tmp /app/data/admin_files \
+    && chown -R yume:yume /app/data
+
+USER yume
 
 EXPOSE 8000
 

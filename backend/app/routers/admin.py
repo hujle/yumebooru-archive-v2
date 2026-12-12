@@ -12,6 +12,7 @@ from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
+from app.auth import destroy_user_sessions
 from app.dependencies import (
     PermissionChecker,
     csrf_guard,
@@ -28,6 +29,7 @@ from app.models import (
     FangameVersion,
     OnlinePlayBuild,
     Submission,
+    SubmissionKind,
     SubmissionStatus,
     User,
     VersionStatus,
@@ -70,6 +72,13 @@ from app.services.data_browser import (
     save_data_file,
 )
 from app.services.metrics import refresh_archive_metrics
+from app.services.user_management import (
+    PermissionDenied,
+    check_can_create,
+    check_can_delete,
+    check_can_edit,
+    is_super_admin,
+)
 from app.services.online_play_service import (
     OnlinePlayError,
     deploy_online_game,
@@ -90,6 +99,22 @@ from app.services.torrent import regenerate_master_torrent
 
 class UploadTooLargeError(Exception):
     pass
+
+
+def _http_url_or_none(value: str | None) -> str | None:
+    """Allow only http(s) URLs; return None for empty values."""
+    if not value:
+        return None
+    stripped = value.strip()
+    if not stripped:
+        return None
+    lowered = stripped.casefold()
+    if not (lowered.startswith("http://") or lowered.startswith("https://")):
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail="URL must use http:// or https://",
+        )
+    return stripped
 
 
 async def _activate_online_play(
@@ -237,6 +262,36 @@ def _submission_online_play_error_redirect(
 router = APIRouter(prefix="/admin", tags=["admin"])
 
 
+def _parse_fangame_status(value: str) -> FangameStatus:
+    try:
+        return FangameStatus(value)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid game status: {value}",
+        ) from exc
+
+
+def _parse_version_status(value: str) -> VersionStatus:
+    try:
+        return VersionStatus(value)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid version status: {value}",
+        ) from exc
+
+
+def _parse_submission_kind(value: str) -> SubmissionKind:
+    try:
+        return SubmissionKind(value)
+    except ValueError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST,
+            detail=f"Invalid submission kind: {value}",
+        ) from exc
+
+
 def _get_user_or_404(db: Session, user_id: int) -> User:
     user = db.get(User, user_id)
     if not user:
@@ -359,6 +414,7 @@ def _apply_upload_to_version(
     file: UploadFile | None,
     changes: dict[str, str],
     chunked_upload: ChunkedUpload | None = None,
+    actor: User | None = None,
 ) -> None:
     if file and file.filename and chunked_upload:
         raise HTTPException(
@@ -366,6 +422,17 @@ def _apply_upload_to_version(
         )
     if not (file and file.filename) and not chunked_upload:
         return
+    if actor is not None and not actor.has_permission(PERM_UPLOAD_FILES):
+        raise HTTPException(
+            status_code=403, detail="Missing permission to upload files"
+        )
+    # Replacing an existing archived file is effectively a deletion, so require
+    # that permission too when a file already exists.
+    if v.file_path and actor is not None and not actor.has_permission(PERM_DELETE_ENTRIES):
+        raise HTTPException(
+            status_code=403,
+            detail="Missing permission to replace an existing archive file",
+        )
     try:
         if chunked_upload:
             save_upload_path(
@@ -451,7 +518,6 @@ def dashboard(
             "total_games": total_games,
             "pending_submissions": total_subs,
             "show_dashboard_metrics": user.has_permission(PERM_ADD_ENTRIES),
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -509,7 +575,6 @@ def data_browser(
             "entries": entries,
             "message": message,
             "error": error,
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -596,7 +661,6 @@ def users_list(
             "title": "Manage Users",
             "users": users,
             "permission_names": list(permissions_to_names(ALL_PERMISSIONS)),
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -616,7 +680,6 @@ def user_new_form(
             "title": "New User",
             "edit_user": None,
             "permission_names": list(permissions_to_names(ALL_PERMISSIONS)),
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -634,18 +697,33 @@ def user_create(
 ):
     from app.auth import hash_password
 
+    username = username.strip()
+    email = email.strip()
+    if not username or not email:
+        raise HTTPException(status_code=400, detail="Username and email are required")
+    if len(username) > 120 or len(email) > 255:
+        raise HTTPException(status_code=400, detail="Username or email is too long")
     if db.execute(select(User).where(User.username == username)).scalar_one_or_none():
         raise HTTPException(status_code=400, detail="Username taken")
     if db.execute(select(User).where(User.email == email)).scalar_one_or_none():
         raise HTTPException(status_code=400, detail="Email already in use")
     if len(password) < 8:
         raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+    if len(password.encode("utf-8")) > 72:
+        raise HTTPException(
+            status_code=400, detail="Password must be at most 72 bytes (UTF-8)"
+        )
+    requested_permissions = names_to_permissions(permissions)
+    try:
+        check_can_create(user, requested_permissions)
+    except PermissionDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     new_user = User(
         username=username,
         email=email,
         password_hash=hash_password(password),
         is_active=is_active,
-        permissions=names_to_permissions(permissions),
+        permissions=requested_permissions,
     )
     db.add(new_user)
     db.commit()
@@ -670,7 +748,6 @@ def user_edit_form(
             "title": "Edit User",
             "edit_user": edit_user,
             "permission_names": list(permissions_to_names(ALL_PERMISSIONS)),
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -690,6 +767,12 @@ def user_update(
     from app.auth import hash_password
 
     edit_user = _get_user_or_404(db, user_id)
+    username = username.strip()
+    email = email.strip()
+    if not username or not email:
+        raise HTTPException(status_code=400, detail="Username and email are required")
+    if len(username) > 120 or len(email) > 255:
+        raise HTTPException(status_code=400, detail="Username or email is too long")
     if db.execute(
         select(User).where(User.username == username, User.id != edit_user.id)
     ).scalar_one_or_none():
@@ -700,13 +783,25 @@ def user_update(
         raise HTTPException(status_code=400, detail="Email already in use")
     if password and len(password) < 8:
         raise HTTPException(status_code=400, detail="Password must be at least 8 characters")
+    if password and len(password.encode("utf-8")) > 72:
+        raise HTTPException(
+            status_code=400, detail="Password must be at most 72 bytes (UTF-8)"
+        )
+    requested_permissions = names_to_permissions(permissions)
+    try:
+        check_can_edit(user, edit_user, requested_permissions, is_active)
+    except PermissionDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    password_changed = bool(password)
     edit_user.username = username
     edit_user.email = email
     edit_user.is_active = is_active
-    edit_user.permissions = names_to_permissions(permissions)
-    if password:
+    edit_user.permissions = requested_permissions
+    if password_changed:
         edit_user.password_hash = hash_password(password)
     db.commit()
+    if password_changed or not is_active:
+        destroy_user_sessions(edit_user.id)
     return RedirectResponse(url="/admin/users", status_code=status.HTTP_303_SEE_OTHER)
 
 
@@ -717,10 +812,11 @@ def user_delete(
     user: User = Depends(PermissionChecker(PERM_MANAGE_USERS)),
 ):
     target = _get_user_or_404(db, user_id)
-    if target.id == user.id:
-        raise HTTPException(status_code=400, detail="Cannot delete yourself")
-    if target.username == settings.admin_username:
-        raise HTTPException(status_code=400, detail="Cannot delete the pre-configured admin account")
+    try:
+        check_can_delete(user, target)
+    except PermissionDenied as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    destroy_user_sessions(target.id)
     db.delete(target)
     db.commit()
     return RedirectResponse(url="/admin/users", status_code=status.HTTP_303_SEE_OTHER)
@@ -745,7 +841,6 @@ def games_list(
             "user": user,
             "title": "Manage Games",
             "games": games,
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -766,7 +861,6 @@ def game_new_form(
             "title": "New Game",
             "game": None,
             "engines": list_game_engines(db),
-            "csrf_token": request.cookies.get("csrf_token", ""),
             "online_play_error": request.query_params.get("online_play_error"),
             "online_play_requested": request.query_params.get("online_play_requested") == "1",
         },
@@ -795,7 +889,7 @@ def game_create(
         author=author,
         description=description,
         release_year=release_year_int,
-        status=FangameStatus(status_value),
+        status=_parse_fangame_status(status_value),
     )
     db.add(game)
     db.commit()
@@ -828,7 +922,6 @@ def game_edit_form(
             "title": "Edit Game",
             "game": game,
             "engines": list_game_engines(db),
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -866,10 +959,16 @@ def game_update(
             changes[field] = f"{old} → {new_val}"
             setattr(game, field, new_val)
     if "status" in changes:
-        game.status = FangameStatus(status_value)
+        game.status = _parse_fangame_status(status_value)
 
     title_changed = old_title != game.title
     if title_changed:
+        if title_collision_exists(db, game.id, game.title):
+            db.rollback()
+            raise HTTPException(
+                status_code=status.HTTP_409_CONFLICT,
+                detail="Another game already uses the same sanitized title.",
+            )
         db.flush()
         migrated_versions = _migrate_game_files(db, game, old_title)
         if migrated_versions:
@@ -953,7 +1052,6 @@ def versions_list(
                 key=lambda version: (version.display_order, version.id),
             ),
             "can_reorder_versions": user.has_permission(PERM_EDIT_ENTRIES),
-            "csrf_token": request.cookies.get("csrf_token", ""),
             "online_play_error": request.query_params.get("online_play_error"),
         },
     )
@@ -1013,7 +1111,6 @@ def version_new_form(
             "game": game,
             "version": None,
             "engines": list_game_engines(db),
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -1042,6 +1139,7 @@ async def version_create(
     release_year_int = int(release_year) if release_year and release_year.isdigit() else None
     game = _get_game_or_404(db, game_id)
     engine_name = add_game_engine(db, engine)
+    download_url = _http_url_or_none(download_url)
     v = FangameVersion(
         fangame_id=game.id,
         engine=engine_name,
@@ -1050,7 +1148,7 @@ async def version_create(
         is_translation=is_translation,
         download_url=download_url,
         release_year=release_year_int,
-        status=VersionStatus(status_value),
+        status=_parse_version_status(status_value),
         display_order=_next_version_order(db, game.id),
     )
     db.add(v)
@@ -1059,7 +1157,7 @@ async def version_create(
     db.flush()
 
     changes: dict[str, str] = {}
-    _apply_upload_to_version(db, game, v, file, changes, chunked_upload)
+    _apply_upload_to_version(db, game, v, file, changes, chunked_upload, actor=user)
     if not changes.get("file") and download_url:
         v.status = VersionStatus.MISSING if status_value == "MISSING" else VersionStatus.ARCHIVED
 
@@ -1107,7 +1205,6 @@ def version_edit_form(
             "game": game,
             "version": version,
             "engines": list_game_engines(db),
-            "csrf_token": request.cookies.get("csrf_token", ""),
             "online_play_error": request.query_params.get("online_play_error"),
             "online_play_requested": request.query_params.get("online_play_requested") == "1",
         },
@@ -1152,7 +1249,7 @@ async def version_update(
         ("version", version),
         ("language", language),
         ("is_translation", is_translation),
-        ("download_url", download_url),
+        ("download_url", _http_url_or_none(download_url)),
         ("release_year", release_year_int),
     ]
     for field, new_val in fields:
@@ -1168,14 +1265,14 @@ async def version_update(
             changes["file_path"] = f"migrated → {v.file_path}"
 
     # Handle file upload / replacement
-    _apply_upload_to_version(db, game, v, file, changes, chunked_upload)
+    _apply_upload_to_version(db, game, v, file, changes, chunked_upload, actor=user)
     if not changes.get("file"):
         # Refresh existing metadata in case a migration happened or file was missing.
         refresh_file_metadata(v)
 
     if old_status.value != status_value:
         changes["status"] = f"{old_status.value} → {status_value}"
-    v.status = VersionStatus(status_value)
+    v.status = _parse_version_status(status_value)
     db.flush()
     _recalc_game_status(game)
     db.commit()
@@ -1275,7 +1372,6 @@ def submissions_list(
             "title": "Submissions",
             "submissions": subs,
             "games": games,
-            "csrf_token": request.cookies.get("csrf_token", ""),
         },
     )
 
@@ -1292,20 +1388,11 @@ def review_form(
     sub = _get_submission_or_404(db, submission_id)
     games = db.execute(select(Fangame).order_by(Fangame.title)).unique().scalars().all()
     # Build a readable example path for the reviewer based on submission metadata.
-    example_path = None
-    if sub.kind.value in ("NEW_VERSION", "TRANSLATION"):
-        target_title = sub.title
-        for g in games:
-            if g.title.lower() == sub.title.lower():
-                target_title = g.title
-                break
-        example_path = build_canonical_directory(
-            target_title, sub.version or "<version>", sub.language, sub.kind.value == "TRANSLATION"
-        )
-    elif sub.kind.value == "NEW_GAME":
-        example_path = build_canonical_directory(
-            sub.title, sub.version or "<version>", sub.language, False
-        )
+    canonical_path_hint = (
+        "<game>/Translations/<version>/<language>"
+        if sub.kind.value == "TRANSLATION"
+        else "<game>/Original/<version>"
+    )
 
     return templates.TemplateResponse(
         "admin/review_submission.html",
@@ -1316,9 +1403,7 @@ def review_form(
             "submission": sub,
             "games": games,
             "engines": list_game_engines(db),
-            "canonical_path_example": example_path,
-            "settings": settings,
-            "csrf_token": request.cookies.get("csrf_token", ""),
+            "canonical_path_hint": canonical_path_hint,
             "online_play_error": request.query_params.get("online_play_error"),
         },
     )
@@ -1357,6 +1442,13 @@ async def review_submission(
         sub.reviewed_by_id = user.id
         sub.reviewed_at = now_utc()
         sub.status = SubmissionStatus.REJECTED
+        # Remove the uploaded temp file so rejected submissions do not accumulate.
+        if sub.file_path:
+            try:
+                Path(sub.file_path).unlink(missing_ok=True)
+            except OSError:
+                pass
+            sub.file_path = None
         db.commit()
         return RedirectResponse(url="/admin/submissions", status_code=status.HTTP_303_SEE_OTHER)
 
@@ -1384,11 +1476,11 @@ async def review_submission(
             if matches:
                 target_game = matches[0]
 
-    is_version_submission = sub.kind in (
-        "NEW_GAME",
-        "NEW_VERSION",
-        "TRANSLATION",
-    )
+    is_version_submission = sub.kind in {
+        SubmissionKind.NEW_GAME,
+        SubmissionKind.NEW_VERSION,
+        SubmissionKind.TRANSLATION,
+    }
     if sub.kind == "METADATA" and target_game is None:
         raise HTTPException(
             status_code=400,
@@ -1399,21 +1491,27 @@ async def review_submission(
     engine_value = (engine or sub.engine or "").strip() or None
     version_value = version or sub.version or ""
     language_value = language or sub.language or ""
-    is_trans = is_translation or sub.kind == "TRANSLATION"
+    is_trans = is_translation or sub.kind == SubmissionKind.TRANSLATION
     existing_missing_version: FangameVersion | None = None
     if target_game is not None:
-        matching_missing_versions = [
+        all_matching = [
             candidate
             for candidate in db.execute(
                 select(FangameVersion).where(
                     FangameVersion.fangame_id == target_game.id,
-                    FangameVersion.status == VersionStatus.MISSING,
                 )
             ).scalars()
             if candidate.version.strip().casefold() == version_value.strip().casefold()
             and candidate.language.strip().casefold() == language_value.strip().casefold()
             and candidate.is_translation == is_trans
         ]
+        non_missing = [c for c in all_matching if c.status != VersionStatus.MISSING]
+        if non_missing:
+            raise HTTPException(
+                status_code=409,
+                detail="A non-missing version already matches this submission. Resolve it before approving.",
+            )
+        matching_missing_versions = [c for c in all_matching if c.status == VersionStatus.MISSING]
         if len(matching_missing_versions) > 1:
             raise HTTPException(
                 status_code=409,
@@ -1439,16 +1537,18 @@ async def review_submission(
                 language_value,
                 is_trans,
             )
-            target_dir.mkdir(parents=True, exist_ok=True)
-            # Clear any previous contents to avoid collisions.
-            for item in target_dir.iterdir():
-                if item.is_file():
-                    item.unlink()
-                elif item.is_dir():
-                    shutil.rmtree(item)
+            # Validate containment BEFORE creating directories or deleting
+            # anything, so a rejected path cannot mutate the filesystem.
             dest = target_dir / sanitize_name(source.name)
             if not is_path_within_archive(_safe_realpath(dest)):
                 raise HTTPException(status_code=400, detail="Computed destination is outside archive")
+            target_dir.mkdir(parents=True, exist_ok=True)
+            # Remove only files in the target directory. Subdirectories are
+            # language editions that must not be destroyed by a language-less
+            # version upload.
+            for item in target_dir.iterdir():
+                if item.is_file():
+                    item.unlink()
             shutil.move(str(source), str(dest))
             final_path = dest
 
@@ -1490,14 +1590,14 @@ async def review_submission(
             v.file_path = None
             v.file_size = None
         if sub.external_url:
-            v.download_url = sub.external_url
+            v.download_url = _http_url_or_none(sub.external_url)
         elif existing_missing_version is None:
             v.download_url = None
         if release_year_int is not None or existing_missing_version is None:
             v.release_year = release_year_int
         v.status = (
             VersionStatus.ARCHIVED
-            if final_path or sub.external_url
+            if final_path or v.download_url
             else VersionStatus.MISSING
         )
         if final_path and final_path.exists():

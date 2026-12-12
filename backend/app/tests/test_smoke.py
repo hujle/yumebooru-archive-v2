@@ -12,8 +12,11 @@ from app.main import app
 
 
 def _get_csrf(client):
-    r = client.get("/login")
-    return r.cookies.get("csrf_token")
+    client.get("/login")
+    cookie = client.cookies.get("csrf_token") or ""
+    # The signed CSRF cookie is "<token>.<signature>"; forms/headers need the
+    # token half only.
+    return cookie.split(".", 1)[0]
 
 
 def _stage_chunked_upload(client, csrf, content, filename="archive.zip"):
@@ -57,7 +60,7 @@ def test_index():
         assert 'rel="icon" href="/static/img/favicon.ico"' in response.text
         assert response.headers["cache-control"] == "no-store"
         assert response.headers["cloudflare-cdn-cache-control"] == "no-store"
-        assert response.text.index("localStorage.getItem('theme')") < response.text.index(
+        assert response.text.index("/static/js/theme-init.js") < response.text.index(
             'href="/static/css/style.css"'
         )
 
@@ -766,7 +769,7 @@ def test_forgot_password_does_not_disclose_reset_url_when_email_fails(monkeypatc
     assert existing_account_response.text == unknown_account_response.text
     with SessionLocal() as db:
         user = db.query(User).filter_by(email=email).one()
-        assert user.reset_token is None
+        assert user.reset_token_hash is None
 
 
 def test_password_reset_link_accepts_database_datetime():
@@ -1813,7 +1816,11 @@ def test_regenerate_torrent_returns_compact_message(monkeypatch):
         )
         assert login.status_code == 303
 
-        response = client.post("/admin/regenerate-torrent")
+        response = client.post(
+            "/admin/regenerate-torrent",
+            data={"csrf_token": csrf},
+            headers={"X-CSRF-Token": csrf},
+        )
         assert response.status_code == 200
         assert response.headers["content-type"].startswith("text/html")
         assert response.text == (

@@ -37,7 +37,7 @@
               {% if v.file_path %}
                 <a class="button small" href="/download/{{ v.file_path }}">Download</a>
               {% elif v.download_url %}
-                <a class="button small" href="{{ v.download_url }}" target="_blank">External</a>
+                <a class="button small" href="{{ v.download_url }}" target="_blank" rel="noopener noreferrer">External</a>
               {% else %}
                 —
               {% endif %}

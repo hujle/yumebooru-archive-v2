@@ -111,10 +111,12 @@ class User(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime, default=now_utc, onupdate=now_utc
     )
-    reset_token: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    reset_token_hash: Mapped[str | None] = mapped_column(String(64), nullable=True)
     reset_token_expires_at: Mapped[datetime | None] = mapped_column(
         DateTime, nullable=True
     )
+    # Marks the account created by the initial seed so it is never reset afterwards.
+    is_seed_admin: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
     @property
     def is_superadmin(self) -> bool:

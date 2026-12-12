@@ -4,6 +4,19 @@ from datetime import datetime
 from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import ValidationError as PydanticValidationError
+
+
+def _validate_http_url(value: str | None) -> str | None:
+    if value is None:
+        return None
+    value = value.strip()
+    if not value:
+        return None
+    lowered = value.casefold()
+    if not (lowered.startswith("http://") or lowered.startswith("https://")):
+        raise ValueError("URL must use http:// or https://")
+    return value
 
 from app.models import PERMISSION_NAMES
 
@@ -82,6 +95,11 @@ class FangameVersionBase(BaseModel):
     release_year: int | None = Field(None, ge=1990, le=2100)
     status: Literal["ARCHIVED", "MISSING"] = "MISSING"
 
+    @field_validator("download_url", mode="before")
+    @classmethod
+    def _validate_download_url(cls, v):
+        return _validate_http_url(v)
+
 
 class FangameVersionCreate(FangameVersionBase):
     pass
@@ -140,6 +158,11 @@ class SubmissionBase(BaseModel):
     contributor_name: str | None = Field(None, max_length=255)
     contributor_contact: str | None = Field(None, max_length=255)
     anonymous: bool = False
+
+    @field_validator("source_url", "external_url", mode="before")
+    @classmethod
+    def _validate_urls(cls, v):
+        return _validate_http_url(v)
 
 
 class SubmissionCreate(SubmissionBase):

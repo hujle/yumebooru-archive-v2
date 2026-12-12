@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from fastapi import APIRouter, Depends, Header, Request, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response, status
 from pydantic import BaseModel, Field
 
-from app.auth import validate_csrf
+from app.auth import client_ip, rate_limit_hit, validate_csrf
+from app.config import settings
 from app.services.chunked_uploads import (
     CHUNK_SIZE_BYTES,
     complete_upload,
@@ -23,9 +24,20 @@ class UploadStartRequest(BaseModel):
 
 @router.post("")
 def start_upload(
+    request: Request,
     payload: UploadStartRequest,
     _csrf: None = Depends(validate_csrf),
 ):
+    # Anonymous endpoint: limit how many upload sessions one IP can start.
+    if not rate_limit_hit(
+        f"upload-start:{client_ip(request)}",
+        settings.upload_start_rate_limit,
+        settings.upload_start_rate_window_seconds,
+    ):
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many upload sessions started. Please try again later.",
+        )
     upload_id, token, chunk_count = create_upload(payload.filename, payload.size)
     return {
         "upload_id": upload_id,

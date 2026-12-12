@@ -153,6 +153,11 @@ function submitUploadForm(form, formData, progressBar, progressStatus) {
       if (xhr.status >= 200 && xhr.status < 300 &&
           (xhr.getResponseHeader('content-type') || '').includes('text/html')) {
         const responseUrl = new URL(xhr.responseURL, window.location.href);
+        if (responseUrl.origin !== window.location.origin) {
+          // Never document.write a response from an unexpected origin.
+          reject(new Error('Received a response from an unexpected origin.'));
+          return;
+        }
         window.history.replaceState(window.history.state, '', responseUrl.href);
         document.open();
         document.write(xhr.responseText);
@@ -263,7 +268,9 @@ document.addEventListener('DOMContentLoaded', () => {
       });
       xhr.addEventListener('load', () => {
         if (xhr.status >= 200 && xhr.status < 300 &&
-            (xhr.getResponseHeader('content-type') || '').includes('text/html')) {
+            (xhr.getResponseHeader('content-type') || '').includes('text/html') &&
+            new URL(xhr.responseURL, window.location.href).origin === window.location.origin) {
+          // Only rewrite the document for same-origin HTML responses.
           const responseUrl = new URL(xhr.responseURL, window.location.href);
           window.history.replaceState(window.history.state, '', responseUrl.href);
           document.open();
@@ -339,6 +346,21 @@ document.addEventListener('htmx:afterSwap', (e) => {
       e.detail.target.style.display = 'block';
     }
   });
+
+  // Directory-browser file-info panel toggles (avoid inline handlers for CSP).
+  document.addEventListener('click', (e) => {
+    const trigger = e.target.closest('[data-action="show-file-info"]');
+    if (trigger) {
+      const panel = document.getElementById('file-info');
+      if (panel) panel.style.display = 'block';
+      return;
+    }
+    const closer = e.target.closest('[data-action="hide-file-info"]');
+    if (closer) {
+      const panel = document.getElementById('file-info');
+      if (panel) panel.style.display = 'none';
+    }
+  });
 });
 
 function attachCopyButtons() {
@@ -376,6 +398,26 @@ document.addEventListener('click', event => {
     `${expanded ? 'Show' : 'Hide'} ${toggle.querySelector('.version-count').textContent} versions for ${toggle.dataset.gameTitle}`
   );
   toggle.querySelector('.version-toggle-icon').textContent = expanded ? '▸' : '▾';
+});
+
+// Generic dropdown toggle helper (replaces inline onclick handlers for CSP).
+document.addEventListener('click', event => {
+  const button = event.target.closest('[data-action="toggle-dropdown"]');
+  if (!button) return;
+  const dropdown = button.closest('.dropdown');
+  if (!dropdown) return;
+  const open = dropdown.classList.toggle('open');
+  button.setAttribute('aria-expanded', String(open));
+});
+
+// Close dropdowns when clicking outside.
+document.addEventListener('click', event => {
+  if (event.target.closest('.dropdown')) return;
+  document.querySelectorAll('.dropdown.open').forEach(dropdown => {
+    dropdown.classList.remove('open');
+    const button = dropdown.querySelector('[data-action="toggle-dropdown"]');
+    if (button) button.setAttribute('aria-expanded', 'false');
+  });
 });
 
 function sortTableByColumn(table, columnIndex, direction) {
