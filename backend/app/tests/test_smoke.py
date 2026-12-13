@@ -140,9 +140,9 @@ def test_play_catalog_shows_database_build_and_native_player_url(monkeypatch, tm
     game_root = player_root / "games" / folder_name
     game_root.mkdir(parents=True)
     (player_root / "index.html").write_text(
-        '<html><head></head><body><script>'
-        "createEasyRpgPlayer({ game: undefined });"
-        "</script></body></html>"
+        '<html lang="en"><head></head><body>'
+        '<script src="index.js"></script><script src="player.js"></script>'
+        "</body></html>"
     )
     (game_root / "RPG_RT.ldb").write_text("database")
     (game_root / "RPG_RT.lmt").write_text("map tree")
@@ -186,9 +186,36 @@ def test_play_catalog_shows_database_build_and_native_player_url(monkeypatch, tm
         assert "Play Online" in response.text
         player = client.get(f"/play/{folder_name}")
         assert player.status_code == 200
-        assert f'game: "{folder_name}"' in player.text
-        assert "game: undefined" not in player.text
+        # The selected build is published as a data attribute because inline
+        # scripts (the previous injection point) are blocked by the site CSP.
+        assert f'data-easyrpg-game="{folder_name}"' in player.text
         assert '<base href="/easyrpg/">' in player.text
+        # The play page must stay covered by the strict site CSP; the shipped
+        # player shell only loads same-origin external scripts, so 'self' is
+        # enough and no inline-script allowance is needed.
+        assert "script-src 'self'" in player.headers["content-security-policy"]
+
+
+def test_easyrpg_player_shell_avoids_inline_scripts():
+    """The vendored EasyRPG shell must not contain inline <script> blocks.
+
+    The site-wide CSP (script-src 'self', optionally replaced by an
+    edge-injected nonce policy) blocks inline scripts, which used to prevent
+    the online-play page from booting at all. All bootstrap code lives in the
+    same-origin data/play/player.js instead.
+    """
+    import re
+
+    shell = Path(__file__).resolve().parents[3] / "data" / "play" / "index.html"
+    html = shell.read_text(encoding="utf-8")
+    for tag in re.findall(r"<script\b[^>]*>", html):
+        assert "src=" in tag, f"inline <script> in the player shell: {tag}"
+    assert 'src="player.js"' in html
+    assert (shell.parent / "player.js").is_file()
+    # player.js must consume the data attribute the /play/<game> route injects.
+    assert "data-easyrpg-game" in (shell.parent / "player.js").read_text(
+        encoding="utf-8"
+    )
 
 
 def test_online_version_selection_replaces_build_and_edit_can_disable(

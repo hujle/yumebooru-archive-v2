@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import csv
 import io
-import json
 import os
 import secrets
 import shutil
@@ -313,16 +312,21 @@ def play_online_game(
             status_code=503, detail="The EasyRPG Web Player could not be loaded."
         ) from exc
 
-    if player_html.count("game: undefined") != 1 or player_html.count("<head>") != 1:
+    if "<html" not in player_html or player_html.count("<head>") != 1:
         raise HTTPException(
             status_code=503,
             detail="The EasyRPG Web Player configuration is not supported.",
         )
     player_html = player_html.replace(
-        "game: undefined", f"game: {json.dumps(game_name)}", 1
-    )
-    player_html = player_html.replace(
         "<head>", '<head>\n  <base href="/easyrpg/">', 1
+    )
+    # The site CSP blocks inline scripts, so the player shell cannot embed the
+    # game name in its bootstrap code. Publish it as a data attribute on the
+    # root element instead; data/play/player.js reads it on startup.
+    player_html = player_html.replace(
+        "<html",
+        f"<html data-easyrpg-game={xmlutils.quoteattr(game_name)}",
+        1,
     )
     return HTMLResponse(content=player_html)
 

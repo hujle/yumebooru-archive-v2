@@ -385,12 +385,15 @@ async def site_middleware(request: Request, call_next):
         if "Content-Security-Policy" not in response.headers:
             response.headers["Content-Security-Policy"] = (
                 "default-src 'self'; "
-                "script-src 'self'; "
+                # static.cloudflareinsights.com: the Cloudflare Web Analytics/RUM
+                # beacon injected by the edge; without it the console shows a CSP
+                # violation and the beacon fails to load.
+                "script-src 'self' https://static.cloudflareinsights.com; "
                 "style-src 'self' 'unsafe-inline'; "
                 "img-src 'self' data:; "
                 "media-src 'self'; "
                 "font-src 'self'; "
-                "connect-src 'self'; "
+                "connect-src 'self' https://cloudflareinsights.com https://static.cloudflareinsights.com; "
                 "frame-ancestors 'none'; "
                 "base-uri 'self'; "
                 "form-action 'self'"
