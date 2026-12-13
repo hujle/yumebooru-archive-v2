@@ -364,13 +364,15 @@ def play_online_game(
         "<head>", '<head>\n  <base href="/easyrpg/">', 1
     )
     player_html, _ = _externalize_inline_scripts(player_html, game_name)
-    # The EasyRPG player compiles WebAssembly; browsers refuse that under a
-    # nonce-restricted script-src unless 'wasm-unsafe-eval' is present. This
-    # route-owned CSP (the site middleware skips responses that already carry
-    # one) adds that token on top of the regular site policy.
+    # The vendored EasyRPG emscripten build needs 'wasm-unsafe-eval' (for
+    # WebAssembly.instantiate*) and 'unsafe-eval' (its embind glue registers
+    # C++ class methods via the Function() constructor). This route-owned CSP
+    # (the site middleware skips responses that already carry one) adds both
+    # tokens on top of the regular site policy — the relaxation is confined to
+    # the play page, never the rest of the site.
     return HTMLResponse(
         content=player_html,
-        headers={"Content-Security-Policy": site_csp(wasm=True)},
+        headers={"Content-Security-Policy": site_csp(wasm=True, unsafe_eval=True)},
     )
 
 

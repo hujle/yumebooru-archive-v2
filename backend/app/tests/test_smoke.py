@@ -196,9 +196,11 @@ def test_play_catalog_shows_database_build_and_native_player_url(monkeypatch, tm
         assert 'src="index.js"' in player.text
         assert '<base href="/easyrpg/">' in player.text
         csp = player.headers["content-security-policy"]
-        # The wasm token is required for WebAssembly.instantiate under the
-        # edge-injected nonce policy.
+        # 'wasm-unsafe-eval' is required for WebAssembly.instantiate and
+        # 'unsafe-eval' for the embind Function() glue under the vendored
+        # EasyRPG build; both apply only to the play page.
         assert "'wasm-unsafe-eval'" in csp
+        assert "'unsafe-eval'" in csp
         assert "static.cloudflareinsights.com" in csp
 
         boot = client.get(f"/play/{folder_name}/inline-0.js")
