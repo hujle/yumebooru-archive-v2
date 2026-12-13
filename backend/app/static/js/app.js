@@ -521,6 +521,7 @@ document.addEventListener('htmx:afterSwap', event => {
   const orderInput = document.getElementById('version-order-input');
   const saveButton = document.getElementById('save-version-order');
   const cancelButton = document.getElementById('cancel-version-order');
+  const hint = document.getElementById('reorder-hint');
   if (!editButton || !table || !form || !orderInput || !saveButton || !cancelButton) {
     return;
   }
@@ -540,6 +541,7 @@ document.addEventListener('htmx:afterSwap', event => {
     editButton.hidden = enabled;
     form.hidden = !enabled;
     cancelButton.hidden = !enabled;
+    if (hint) hint.hidden = !enabled;
     syncOrder();
     if (enabled) {
       const firstRow = tbody.rows[0];

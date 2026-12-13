@@ -394,6 +394,17 @@ table.data-table .archived { color: var(--text); }
 .cell-status { width: 10%; }
 
 /* Version drag-to-reorder mode */
+.reorder-bar {
+  margin-top: 1rem;
+  padding-top: 0.75rem;
+  border-top: 1px solid var(--border);
+}
+
+.reorder-hint {
+  color: var(--text-dim);
+  font-size: 0.85rem;
+}
+
 .drag-handle {
   color: var(--text-muted);
   margin-right: 0.35rem;

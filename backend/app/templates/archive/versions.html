@@ -12,17 +12,6 @@
 
   <div class="actions">
     <a class="button" href="/admin/games/{{ game.id }}/versions/new">New Version</a>
-    {% if can_reorder_versions %}
-      <button type="button" class="button secondary" id="edit-version-order"
-        {% if q %}disabled title="Clear the search filter to reorder versions"{% endif %}>Edit versions order</button>
-      <form method="post" action="/admin/games/{{ game.id }}/versions/reorder"
-        id="version-order-form" hidden>
-        <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
-        <input type="hidden" name="version_ids" id="version-order-input" value="">
-        <button type="submit" class="button" id="save-version-order">Save new order</button>
-      </form>
-      <button type="button" class="button secondary" id="cancel-version-order" hidden>Cancel</button>
-    {% endif %}
     <a class="button secondary" href="/admin/games">Back to Games</a>
   </div>
 
@@ -31,6 +20,23 @@
     <button class="button" type="submit">Search</button>
     {% if q %}<a class="button secondary" href="/admin/games/{{ game.id }}/versions">Clear</a>{% endif %}
   </form>
+
+  {% if can_reorder_versions %}
+  <div class="actions reorder-bar">
+    <button type="button" class="button secondary" id="edit-version-order"
+      {% if q %}disabled title="Clear the search filter to reorder versions"{% endif %}>Edit versions order</button>
+    <form method="post" action="/admin/games/{{ game.id }}/versions/reorder"
+      id="version-order-form" hidden>
+      <input type="hidden" name="csrf_token" value="{{ csrf_token }}">
+      <input type="hidden" name="version_ids" id="version-order-input" value="">
+      <button type="submit" class="button" id="save-version-order">Save new order</button>
+    </form>
+    <button type="button" class="button secondary" id="cancel-version-order" hidden>Cancel</button>
+    <span class="reorder-hint" id="reorder-hint" hidden>
+      Drag rows to reorder (or focus a row and press Alt+↑/↓), then save.
+    </span>
+  </div>
+  {% endif %}
 
   <div class="table-wrap">
     <table class="data-table" id="versions-table">
