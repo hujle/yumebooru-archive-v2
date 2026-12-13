@@ -393,6 +393,22 @@ table.data-table .archived { color: var(--text); }
 .cell-size { width: 10%; }
 .cell-status { width: 10%; }
 
+/* Version drag-to-reorder mode */
+.drag-handle {
+  color: var(--text-muted);
+  margin-right: 0.35rem;
+  user-select: none;
+}
+
+table.data-table.reorder-mode tbody tr { cursor: grab; }
+
+table.data-table.reorder-mode tbody tr:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+table.data-table tr.dragging { opacity: 0.5; }
+
 .spreadsheet-table th,
 .spreadsheet-table td {
   white-space: normal;

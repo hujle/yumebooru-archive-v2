@@ -485,6 +485,8 @@ document.addEventListener('click', event => {
   const header = event.target.closest('table.data-table thead th[data-sort-column]');
   if (!header) return;
   const table = header.closest('table.data-table');
+  // Column sorting fights with manual drag order; block it while reordering.
+  if (table.classList.contains('reorder-mode')) return;
   const columnIndex = Number(header.dataset.sortColumn);
   const sameColumn = Number(table.dataset.sortColumn) === columnIndex;
   const direction = sameColumn && table.dataset.sortDirection === '1' ? -1 : 1;
@@ -509,3 +511,120 @@ document.addEventListener('DOMContentLoaded', () => initializeSortableTables());
 document.addEventListener('htmx:afterSwap', event => {
   initializeSortableTables(event.detail.target);
 });
+
+// Drag-to-reorder rows on the admin version list. Enabled manually via the
+// "Edit versions order" button so the table stays sortable by default.
+(function initVersionReorder() {
+  const editButton = document.getElementById('edit-version-order');
+  const table = document.getElementById('versions-table');
+  const form = document.getElementById('version-order-form');
+  const orderInput = document.getElementById('version-order-input');
+  const saveButton = document.getElementById('save-version-order');
+  const cancelButton = document.getElementById('cancel-version-order');
+  if (!editButton || !table || !form || !orderInput || !saveButton || !cancelButton) {
+    return;
+  }
+  const tbody = table.tBodies[0];
+  let draggedRow = null;
+
+  function setReorderMode(enabled) {
+    table.classList.toggle('reorder-mode', enabled);
+    [...tbody.rows].forEach(row => {
+      row.draggable = enabled;
+      if (enabled) {
+        row.setAttribute('tabindex', '0');
+      } else {
+        row.removeAttribute('tabindex');
+      }
+    });
+    editButton.hidden = enabled;
+    form.hidden = !enabled;
+    cancelButton.hidden = !enabled;
+    syncOrder();
+    if (enabled) {
+      const firstRow = tbody.rows[0];
+      if (firstRow) firstRow.focus();
+    }
+  }
+
+  function syncOrder() {
+    orderInput.value = [...tbody.rows]
+      .map(row => row.dataset.versionId)
+      .join(',');
+  }
+
+  function rowAfterPointer(y) {
+    let closest = { offset: Number.NEGATIVE_INFINITY, element: null };
+    [...tbody.rows].forEach(row => {
+      if (row === draggedRow) return;
+      const box = row.getBoundingClientRect();
+      const offset = y - box.top - box.height / 2;
+      if (offset < 0 && offset > closest.offset) {
+        closest = { offset, element: row };
+      }
+    });
+    return closest.element;
+  }
+
+  editButton.addEventListener('click', () => setReorderMode(true));
+  cancelButton.addEventListener('click', () => window.location.reload());
+
+  tbody.addEventListener('dragstart', event => {
+    const row = event.target.closest('tr[data-version-id]');
+    if (!row) return;
+    draggedRow = row;
+    row.classList.add('dragging');
+    if (event.dataTransfer) {
+      event.dataTransfer.effectAllowed = 'move';
+      event.dataTransfer.setData('text/plain', row.dataset.versionId);
+    }
+  });
+
+  tbody.addEventListener('dragover', event => {
+    if (!draggedRow) return;
+    event.preventDefault();
+    if (event.dataTransfer) event.dataTransfer.dropEffect = 'move';
+    const afterRow = rowAfterPointer(event.clientY);
+    if (afterRow) {
+      tbody.insertBefore(draggedRow, afterRow);
+    } else if (tbody.lastElementChild !== draggedRow) {
+      tbody.appendChild(draggedRow);
+    }
+    syncOrder();
+  });
+
+  tbody.addEventListener('drop', event => {
+    if (draggedRow) event.preventDefault();
+  });
+
+  tbody.addEventListener('dragend', () => {
+    if (draggedRow) draggedRow.classList.remove('dragging');
+    draggedRow = null;
+    syncOrder();
+  });
+
+  // Keyboard fallback for moving rows (and for touch devices without DnD).
+  tbody.addEventListener('keydown', event => {
+    if (!event.altKey || (event.key !== 'ArrowUp' && event.key !== 'ArrowDown')) {
+      return;
+    }
+    const row = event.target.closest('tr[data-version-id]');
+    if (!row || !table.classList.contains('reorder-mode')) return;
+    event.preventDefault();
+    if (event.key === 'ArrowUp' && row.previousElementSibling) {
+      tbody.insertBefore(row, row.previousElementSibling);
+    } else if (event.key === 'ArrowDown' && row.nextElementSibling) {
+      tbody.insertBefore(row.nextElementSibling, row);
+    } else {
+      return;
+    }
+    row.focus();
+    syncOrder();
+  });
+
+  form.addEventListener('submit', () => {
+    syncOrder();
+    saveButton.disabled = true;
+    saveButton.textContent = 'Saving…';
+  });
+})();

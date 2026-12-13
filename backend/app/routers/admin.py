@@ -1066,7 +1066,6 @@ def game_delete(
 def versions_list(
     request: Request,
     game_id: int,
-    page: int = 1,
     q: str = "",
     db: Session = Depends(get_db_session),
     user: User = Depends(PermissionChecker(PERM_ADD_ENTRIES)),
@@ -1088,9 +1087,6 @@ def versions_list(
             or query in (version.engine or game.engine or "").casefold()
             or query in version.status.value.casefold()
         ]
-    page_versions, pager = paginate(
-        versions, page, per_page=DEFAULT_PAGE_SIZE
-    )
     return templates.TemplateResponse(
         "archive/versions.html",
         {
@@ -1098,47 +1094,47 @@ def versions_list(
             "user": user,
             "title": f"Versions: {game.title}",
             "game": game,
-            "versions": page_versions,
-            "pager": pager,
+            "versions": versions,
             "q": q,
-            "page_url_prefix": pagination_prefix(
-                f"/admin/games/{game_id}/versions", q=q
-            ),
             "can_reorder_versions": user.has_permission(PERM_EDIT_ENTRIES),
             "online_play_error": request.query_params.get("online_play_error"),
         },
     )
 
 
-@router.post("/games/{game_id}/versions/{version_id}/order")
-def version_reorder(
+@router.post("/games/{game_id}/versions/reorder")
+def versions_reorder(
     game_id: int,
-    version_id: int,
-    direction: str = Form(...),
     db: Session = Depends(get_db_session),
     user: User = Depends(PermissionChecker(PERM_EDIT_ENTRIES)),
+    version_ids: str = Form(...),
 ):
-    if direction not in {"up", "down"}:
-        raise HTTPException(status_code=400, detail="Invalid version order direction.")
-    game = _get_game_or_404(db, game_id)
-    versions = sorted(
-        game.versions,
-        key=lambda version: (version.display_order, version.id),
-    )
-    current_index = next(
-        (index for index, version in enumerate(versions) if version.id == version_id),
-        None,
-    )
-    if current_index is None:
-        raise HTTPException(status_code=404, detail="Version not found for this game")
+    """Persist the full drag-and-drop order of a game's versions.
 
-    target_index = current_index + (-1 if direction == "up" else 1)
-    if 0 <= target_index < len(versions):
-        moved_version = versions.pop(current_index)
-        versions.insert(target_index, moved_version)
-        for order, version in enumerate(versions):
-            version.display_order = order
-        db.commit()
+    ``version_ids`` is a comma-separated list of every version id belonging
+    to the game, in the new display order. The payload must contain exactly
+    the game's current versions, so stale or tampered orders are rejected.
+    """
+    try:
+        requested_ids = [
+            int(part) for part in version_ids.split(",") if part.strip()
+        ]
+    except ValueError:
+        raise HTTPException(status_code=400, detail="Invalid version order payload.")
+    game = _get_game_or_404(db, game_id)
+    versions_by_id = {version.id: version for version in game.versions}
+    if (
+        len(requested_ids) != len(versions_by_id)
+        or len(set(requested_ids)) != len(requested_ids)
+        or set(requested_ids) != set(versions_by_id)
+    ):
+        raise HTTPException(
+            status_code=400,
+            detail="Version order does not match the versions of this game.",
+        )
+    for order, version_id in enumerate(requested_ids):
+        versions_by_id[version_id].display_order = order
+    db.commit()
     return RedirectResponse(
         url=f"/admin/games/{game_id}/versions",
         status_code=status.HTTP_303_SEE_OTHER,

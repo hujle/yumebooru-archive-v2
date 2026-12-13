@@ -315,8 +315,11 @@ def test_online_version_selection_replaces_build_and_edit_can_disable(
         assert "Changes:" not in changelog
 
         reordered = client.post(
-            f"/admin/games/{game_id}/versions/{version_ids[1]}/order",
-            data={"direction": "up", "csrf_token": csrf},
+            f"/admin/games/{game_id}/versions/reorder",
+            data={
+                "version_ids": f"{version_ids[1]},{version_ids[0]}",
+                "csrf_token": csrf,
+            },
             follow_redirects=False,
         )
         assert reordered.status_code == 303
@@ -340,6 +343,17 @@ def test_online_version_selection_replaces_build_and_edit_can_disable(
         ) < versions_page.index(
             '<td class="col-order" data-sort-value="1">'
         )
+        # The drag-and-drop reorder UI replaced the old up/down buttons.
+        assert 'id="edit-version-order"' in versions_page
+        assert 'id="version-order-form"' in versions_page
+        assert 'name="direction"' not in versions_page
+        # A missing/stale version id set is rejected instead of reordered.
+        stale_order = client.post(
+            f"/admin/games/{game_id}/versions/reorder",
+            data={"version_ids": f"{version_ids[0]}", "csrf_token": csrf},
+            follow_redirects=False,
+        )
+        assert stale_order.status_code == 400
 
         disabled = client.post(
             f"/admin/games/{game_id}/versions/{version_ids[1]}",
