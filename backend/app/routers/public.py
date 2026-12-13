@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import csv
 import io
+import json
 import os
+import re
 import secrets
 import shutil
 import xml.sax.saxutils as xmlutils
@@ -19,6 +21,7 @@ from sqlalchemy.orm import Session
 
 from app.config import settings
 from app.auth import get_current_user
+from app.csp import site_csp
 from app.pagination import DEFAULT_PAGE_SIZE, paginate, pagination_prefix
 from app.dependencies import get_db_session, get_optional_user
 from app.models import (
@@ -284,11 +287,17 @@ def play_online_page(
     )
 
 
-@router.get("/play/{game_name}", response_class=HTMLResponse)
-def play_online_game(
-    game_name: str,
-    db: Session = Depends(get_db_session),
-):
+_INLINE_SCRIPT_RE = re.compile(
+    r"<script\b([^>]*)>(.*?)</script>", re.IGNORECASE | re.DOTALL
+)
+
+
+def _load_player_shell(game_name: str, db: Session) -> str:
+    """Validate the online-play build and return the vendored player shell.
+
+    The shell's ``game: undefined`` bootstrap placeholder is replaced with the
+    requested game name. Raises 404/503 ``HTTPException`` on any problem.
+    """
     # Do not sync/mutate the DB on a public play page; only verify the existing
     # build row and on-disk folder.
     if sanitize_online_game_name(game_name) != game_name:
@@ -312,23 +321,75 @@ def play_online_game(
             status_code=503, detail="The EasyRPG Web Player could not be loaded."
         ) from exc
 
-    if "<html" not in player_html or player_html.count("<head>") != 1:
+    if player_html.count("game: undefined") != 1 or player_html.count("<head>") != 1:
         raise HTTPException(
             status_code=503,
             detail="The EasyRPG Web Player configuration is not supported.",
         )
+    return player_html.replace(
+        "game: undefined", f"game: {json.dumps(game_name)}", 1
+    )
+
+
+def _externalize_inline_scripts(html: str, game_name: str) -> tuple[str, list[str]]:
+    """Replace inline ``<script>`` blocks with same-origin external references.
+
+    The site CSP forbids inline scripts (``script-src`` without
+    ``'unsafe-inline'``, plus whatever nonce policy the CDN edge injects), so
+    the player shell's bootstrap code is served from ``/play/<game>/inline-N.js``
+    instead. Returns the rewritten HTML and the extracted script bodies in
+    document order. Script tags that already carry a ``src`` are left untouched.
+    The vendored shell under ``data/play`` is never modified on disk.
+    """
+    scripts: list[str] = []
+
+    def _replace(match: re.Match[str]) -> str:
+        attrs, body = match.group(1), match.group(2)
+        if re.search(r"\bsrc\s*=", attrs, re.IGNORECASE):
+            return match.group(0)
+        index = len(scripts)
+        scripts.append(body)
+        return f'<script src="/play/{game_name}/inline-{index}.js"></script>'
+
+    return _INLINE_SCRIPT_RE.sub(_replace, html), scripts
+
+
+@router.get("/play/{game_name}", response_class=HTMLResponse)
+def play_online_game(
+    game_name: str,
+    db: Session = Depends(get_db_session),
+):
+    player_html = _load_player_shell(game_name, db)
     player_html = player_html.replace(
         "<head>", '<head>\n  <base href="/easyrpg/">', 1
     )
-    # The site CSP blocks inline scripts, so the player shell cannot embed the
-    # game name in its bootstrap code. Publish it as a data attribute on the
-    # root element instead; data/play/player.js reads it on startup.
-    player_html = player_html.replace(
-        "<html",
-        f"<html data-easyrpg-game={xmlutils.quoteattr(game_name)}",
-        1,
+    player_html, _ = _externalize_inline_scripts(player_html, game_name)
+    # The EasyRPG player compiles WebAssembly; browsers refuse that under a
+    # nonce-restricted script-src unless 'wasm-unsafe-eval' is present. This
+    # route-owned CSP (the site middleware skips responses that already carry
+    # one) adds that token on top of the regular site policy.
+    return HTMLResponse(
+        content=player_html,
+        headers={"Content-Security-Policy": site_csp(wasm=True)},
     )
-    return HTMLResponse(content=player_html)
+
+
+@router.get("/play/{game_name}/inline-{script_index}.js")
+def play_game_inline_script(
+    game_name: str,
+    script_index: int,
+    db: Session = Depends(get_db_session),
+):
+    """Serve one of the player shell's inline bootstrap scripts.
+
+    Same validation as the play page: the script is derived from the vendored
+    shell on every request, so ``data/play`` stays untouched on disk.
+    """
+    player_html = _load_player_shell(game_name, db)
+    _, scripts = _externalize_inline_scripts(player_html, game_name)
+    if script_index >= len(scripts):
+        raise HTTPException(status_code=404, detail="Inline script not found")
+    return Response(content=scripts[script_index], media_type="text/javascript")
 
 
 @router.get("/", response_class=HTMLResponse)

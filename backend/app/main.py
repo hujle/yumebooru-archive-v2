@@ -22,6 +22,7 @@ from app.auth import (
     new_csrf_cookie_value,
 )
 from app.config import collect_insecure_settings, settings
+from app.csp import site_csp
 from app.models import (
     Base,
     SessionLocal,
@@ -383,21 +384,7 @@ async def site_middleware(request: Request, call_next):
         response.headers["Referrer-Policy"] = "strict-origin-when-cross-origin"
         response.headers["Strict-Transport-Security"] = "max-age=31536000; includeSubDomains"
         if "Content-Security-Policy" not in response.headers:
-            response.headers["Content-Security-Policy"] = (
-                "default-src 'self'; "
-                # static.cloudflareinsights.com: the Cloudflare Web Analytics/RUM
-                # beacon injected by the edge; without it the console shows a CSP
-                # violation and the beacon fails to load.
-                "script-src 'self' https://static.cloudflareinsights.com; "
-                "style-src 'self' 'unsafe-inline'; "
-                "img-src 'self' data:; "
-                "media-src 'self'; "
-                "font-src 'self'; "
-                "connect-src 'self' https://cloudflareinsights.com https://static.cloudflareinsights.com; "
-                "frame-ancestors 'none'; "
-                "base-uri 'self'; "
-                "form-action 'self'"
-            )
+            response.headers["Content-Security-Policy"] = site_csp()
         cookie = request.cookies.get("csrf_token")
         if not cookie or not _csrf_cookie_is_valid(cookie):
             response.set_cookie(
