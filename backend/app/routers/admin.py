@@ -94,6 +94,7 @@ from app.services.storage import (
     sanitize_name,
     save_upload,
     save_upload_path,
+    title_collision_exists,
 )
 from app.services.torrent import regenerate_master_torrent
 

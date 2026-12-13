@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import BinaryIO
 
 from fastapi import UploadFile
+from sqlalchemy import select
 
 from app.config import settings
 from app.services.filesystem import _safe_realpath, compute_checksums, is_path_within_archive
