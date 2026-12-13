@@ -545,6 +545,28 @@ def test_data_browser_permission_and_safe_file_operations(monkeypatch, tmp_path)
         assert removed_folder.status_code == 303
         assert not (data_root / "new folder").exists()
         assert not nested_file.exists()
+        # db.sqlite inside the data directory stays protected: it is hidden
+        # from listings, cannot be opened directly, and deletion is refused.
+        fake_db = data_root / "db.sqlite"
+        fake_db.write_bytes(b"SQLite format 3\x00fake database")
+        listing = client.get("/admin/data")
+        assert listing.status_code == 200
+        assert "db.sqlite" not in listing.text
+        assert client.get("/admin/data", params={"path": "db.sqlite"}).status_code == 400
+        blocked = client.post(
+            "/admin/data/delete",
+            data={
+                "path": "db.sqlite",
+                "current_path": "",
+                "csrf_token": csrf,
+            },
+            follow_redirects=False,
+        )
+        assert blocked.status_code == 303
+        assert fake_db.is_file()
+        blocked_view = client.get(blocked.headers["location"])
+        assert blocked_view.status_code == 200
+        assert "cannot be accessed" in blocked_view.text
         root_delete = client.post(
             "/admin/data/delete",
             data={"path": "", "current_path": "", "csrf_token": csrf},

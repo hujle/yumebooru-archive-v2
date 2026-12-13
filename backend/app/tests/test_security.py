@@ -212,16 +212,42 @@ def test_version_upload_requires_upload_permission():
         assert r.status_code == 403
 
 
-def test_data_browser_cannot_escape_admin_files_root():
-    """Data browser must be scoped so archive data cannot reach db.sqlite."""
+def test_data_browser_exposes_data_dir_but_shields_the_database(tmp_path, monkeypatch):
+    """Admins may manage everything in data/ except the app's db.sqlite."""
+    from uuid import uuid4
+
+    import app.services.data_browser as data_browser
     from app.auth import hash_password
     from app.models import SessionLocal, User
 
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    (data_root / "torrents").mkdir()
+    (data_root / "db.sqlite").write_bytes(b"SQLite format 3\x00private database\x00")
+    monkeypatch.setattr(data_browser, "DATA_ROOT", data_root)
+
+    # The whole data directory is browsable, with the database hidden from it.
+    target, entries = data_browser.list_data_directory()
+    assert target == data_browser._data_root()
+    names = [entry["name"] for entry in entries]
+    assert "torrents" in names
+    assert "db.sqlite" not in names
+
+    # The database file is unreachable directly, via traversal, or by deletion.
+    for attempted in ("db.sqlite", "torrents/../db.sqlite"):
+        with pytest.raises(data_browser.DataBrowserError):
+            data_browser.resolve_data_path(attempted)
+    with pytest.raises(data_browser.DataBrowserError):
+        data_browser.delete_data_path("db.sqlite")
+    assert (data_root / "db.sqlite").is_file()
+
+    # The HTTP route refuses the database file as well.
+    username = f"data-viewer-{uuid4().hex[:8]}"
     with SessionLocal() as db:
         db.add(
             User(
-                username="data-viewer",
-                email="data@example.com",
+                username=username,
+                email=f"{username}@example.com",
                 password_hash=hash_password("password"),
                 is_active=True,
                 permissions=1 << 7,  # ACCESS_ARCHIVE_DATA
@@ -234,15 +260,15 @@ def test_data_browser_cannot_escape_admin_files_root():
         r = client.post(
             "/login",
             data={
-                "username": "data-viewer",
+                "username": username,
                 "password": "password",
                 "csrf_token": csrf,
             },
             follow_redirects=False,
         )
         assert r.status_code == 303
-        r = client.get("/admin/data/browse?path=../db.sqlite")
-        assert r.status_code in (400, 403, 404)
+        r = client.get("/admin/data", params={"path": "db.sqlite"})
+        assert r.status_code == 400
 
 
 def test_login_without_csrf_is_rejected():

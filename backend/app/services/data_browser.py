@@ -7,10 +7,13 @@ from datetime import datetime, timezone
 from pathlib import Path, PurePosixPath
 from typing import BinaryIO
 
-# The data browser is intentionally scoped to a dedicated admin-upload folder
-# so that users with can_access_archive_data cannot reach db.sqlite, the archive
-# root, online-play assets, or torrent files.
-DATA_ROOT = Path(__file__).resolve().parents[3] / "data" / "admin_files"
+# The data browser gives admins full read/write access to the application's
+# data directory (archive, torrent assets, online-play builds, staging
+# uploads). The single exception is the application's SQLite database, which
+# must never be reachable through the browser, even for admins.
+DATA_ROOT = Path(__file__).resolve().parents[3] / "data"
+_PROTECTED_DB_FILENAME = "db.sqlite"
+_PROTECTED_DB_MESSAGE = "The application database file cannot be accessed."
 
 
 class DataBrowserError(ValueError):
@@ -23,6 +26,19 @@ def _data_root() -> Path:
     root = DATA_ROOT.resolve()
     root.mkdir(parents=True, exist_ok=True)
     return root
+
+
+def _is_protected_db_path(target: Path, root: Path) -> bool:
+    """True when target is the application database directly inside the root.
+
+    Only the real database file at the top of the data directory is protected;
+    unrelated files elsewhere in the tree may use the same name.
+    """
+    try:
+        relative = target.relative_to(root)
+    except ValueError:
+        return False
+    return len(relative.parts) == 1 and relative.name == _PROTECTED_DB_FILENAME
 
 
 def _validate_component(name: str) -> str:
@@ -64,6 +80,8 @@ def resolve_data_path(relative_path: str | None = "") -> Path:
     resolved = target.resolve(strict=False)
     if not resolved.is_relative_to(root):
         raise DataBrowserError("The requested path is outside the data directory.")
+    if _is_protected_db_path(resolved, root):
+        raise DataBrowserError(_PROTECTED_DB_MESSAGE)
     return resolved
 
 
@@ -74,6 +92,7 @@ def list_data_directory(relative_path: str | None = "") -> tuple[Path, list[dict
     if not target.is_dir():
         raise NotADirectoryError("The requested path is not a folder.")
 
+    root = _data_root()
     entries = []
     for entry in sorted(
         target.iterdir(),
@@ -83,6 +102,8 @@ def list_data_directory(relative_path: str | None = "") -> tuple[Path, list[dict
         ),
     ):
         if entry.is_symlink():
+            continue
+        if target == root and entry.name == _PROTECTED_DB_FILENAME:
             continue
         stat = entry.stat()
         entries.append(
