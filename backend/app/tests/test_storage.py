@@ -11,8 +11,12 @@ os.environ.setdefault(
 )
 
 from app.config import settings
-from app.models import Fangame, FangameVersion
-from app.services.storage import build_canonical_directory, save_upload_path
+from app.models import Fangame, FangameVersion, SessionLocal
+from app.services.storage import (
+    build_canonical_directory,
+    move_to_canonical,
+    save_upload_path,
+)
 
 
 def test_original_language_editions_keep_separate_files(tmp_path, monkeypatch):
@@ -47,3 +51,45 @@ def test_original_without_language_keeps_legacy_canonical_path(
     assert build_canonical_directory("Game", "0.10", "") == (
         settings.archive_root_dir / "Game" / "Original" / "0.10"
     )
+
+
+def test_setting_language_on_language_less_version_migrates_file(
+    tmp_path, monkeypatch
+):
+    """Regression test: setting a language on a version that had no language.
+
+    The version file lives directly in .../Original/<version>/, and the new
+    language directory is nested inside the old one. The migration must not
+    attempt to move the destination directory into itself.
+    """
+    monkeypatch.setattr(settings, "archive_root_dir", tmp_path / "archive")
+    db = SessionLocal()
+    try:
+        game = Fangame(title=".B.P")
+        db.add(game)
+        db.commit()
+        version = FangameVersion(fangame_id=game.id, version="0.00", language="")
+        db.add(version)
+        db.commit()
+
+        source = tmp_path / "game.zip"
+        source.write_bytes(b"game data")
+        saved = save_upload_path(source, "game.zip", game, version)
+        assert saved == (
+            settings.archive_root_dir / ".B.P" / "Original" / "0.00" / "game.zip"
+        )
+
+        # Simulate the admin form: language changed from "" to "Japanese".
+        version.language = "Japanese"
+        moved = move_to_canonical(version, game.title, "0.00", "")
+
+        expected = (
+            settings.archive_root_dir / ".B.P" / "Original" / "0.00" / "Japanese"
+        )
+        assert moved is not None
+        assert moved == expected / "game.zip"
+        assert moved.read_bytes() == b"game data"
+        assert not (expected / "Japanese").exists()
+        assert version.file_path == ".B.P/Original/0.00/Japanese/game.zip"
+    finally:
+        db.close()

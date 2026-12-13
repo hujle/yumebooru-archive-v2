@@ -212,8 +212,18 @@ def move_to_canonical(
     if new_dir.exists() and any(new_dir.iterdir()):
         raise FileExistsError(f"Cannot migrate: destination directory already exists: {new_dir}")
 
+    # Snapshot the source entries before moving, excluding the destination
+    # directory itself. When new_dir is nested under old_dir (e.g. adding a
+    # language to a language-less version: .../0.10 -> .../0.10/English), a
+    # plain iterdir() would include the just-created destination folder and
+    # shutil.move() would fail with "Cannot move a directory into itself".
+    new_dir_resolved = _safe_realpath(new_dir)
+    entries = [
+        item for item in old_dir.iterdir() if _safe_realpath(item) != new_dir_resolved
+    ]
+
     # Move contents (files) from old to new directory.
-    for item in old_dir.iterdir():
+    for item in entries:
         target = new_dir / item.name
         if target.exists():
             raise FileExistsError(f"Cannot migrate: target file already exists: {target}")
